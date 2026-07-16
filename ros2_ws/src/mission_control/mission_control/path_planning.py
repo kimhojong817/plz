@@ -22,8 +22,13 @@ stable_index, so results are reproducible for a fixed allocation.
 whole route stays inside its own zone. If the owned region is split in two by
 an obstacle, no path exists between the pieces -- rather than fail the whole
 mission, the stitcher falls back to a direct jump to that target (see
-plan_node_path) so coverage still proceeds; that jump is a straight line the
-drone flies over, which is acceptable degradation for this baseline.
+_stitch) so coverage still proceeds; that jump is a straight line the drone
+flies over, which is acceptable degradation for this baseline.
+
+The stitched route starts AND ends at the depot (home): after visiting every
+owned cell in order, _stitch appends one more A* leg back to the depot, so
+the whole round trip -- including the way home -- stays on the grid and
+routes around obstacles the same way the outbound legs do.
 """
 import heapq
 import math
@@ -291,15 +296,16 @@ def _metric_tsp_order(ctx, depot_id, target_cells):
 # --------------------------------------------------------------------------- #
 class NodePath:
     def __init__(self, coverage_waypoints, home, distance):
-        self.coverage_waypoints = coverage_waypoints  # [(x, y), ...], [0] == home
+        self.coverage_waypoints = coverage_waypoints  # [(x, y), ...], [0] == [-1] == home
         self.home = home                              # (x, y)
         self.distance = distance                      # meters, incl. return-to-home
 
 
 def _stitch(ctx, depot_id, ordered_cells):
     """Turn a visiting order into grid-adjacent cell ids from the depot through
-    every target. Missing links (disconnected owned region) degrade to a direct
-    jump rather than aborting -- see module docstring."""
+    every target and back to the depot. Missing links (disconnected owned
+    region) degrade to a direct jump rather than aborting -- see module
+    docstring."""
     motion_ids = [depot_id]
     current = depot_id
     for target in ordered_cells:
@@ -309,6 +315,13 @@ def _stitch(ctx, depot_id, ordered_cells):
         except NoAdjacentPathError:
             motion_ids.append(target.id)   # jump straight to it
         current = target.id
+
+    try:
+        segment = adjacent_path(ctx, current, depot_id)
+        motion_ids.extend(segment[1:])
+    except NoAdjacentPathError:
+        motion_ids.append(depot_id)        # jump straight back
+
     return motion_ids
 
 
@@ -316,9 +329,10 @@ def plan_node_path(grid, owned_cells, node_position, profile='paper_nn'):
     """Plan one drone's coverage path over its owned cells.
 
     Returns a NodePath whose coverage_waypoints are the cell centers to sweep,
-    starting at home (nearest owned cell to node_position). The return-to-home
-    leg is NOT included in coverage_waypoints -- control_node flies that as its
-    own RETURN_HOME phase -- but it IS counted into `distance`.
+    starting AND ending at home (nearest owned cell to node_position) -- the
+    return-to-home leg is stitched with the same 4-neighbour A* as the rest of
+    the route, so it stays on the grid and routes around obstacles/other
+    zones instead of cutting a straight line back.
     """
     if not owned_cells:
         home = (node_position[0], node_position[1])
@@ -336,12 +350,11 @@ def plan_node_path(grid, owned_cells, node_position, profile='paper_nn'):
     motion_ids = _stitch(ctx, depot.id, ordered)
     waypoints = [ctx.cell_by_id[cid].center for cid in motion_ids]
 
-    # distance: real start -> first cell + along swept cells + last cell -> home
+    # distance: real start -> first waypoint + along the stitched route, which
+    # already ends back at home (waypoints[-1] == home) via the A* return leg.
     home = depot.center
     distance = math.dist(node_position, waypoints[0]) if waypoints else 0.0
     for a, b in zip(waypoints, waypoints[1:]):
         distance += math.dist(a, b)
-    if waypoints:
-        distance += math.dist(waypoints[-1], home)   # return leg (control_node flies it)
 
     return NodePath(waypoints, home, distance)
