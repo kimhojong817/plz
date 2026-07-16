@@ -172,6 +172,9 @@ def _build(_context, *args, **kwargs):
             'mission_map_path': mission_map_path,
             'true_markers_path': true_markers_path,
             'port': 5000,
+            'ugv_map_origin_x': 0.5,
+            'ugv_map_origin_y': 0.0,
+            'ugv_map_origin_yaw_deg': 0.0,
         }],
     )
 

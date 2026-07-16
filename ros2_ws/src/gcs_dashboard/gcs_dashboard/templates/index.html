@@ -24,6 +24,8 @@
                              transition: width 0.2s ease; }
   #coverage-progress-label { min-width: 40px; text-align: right; }
   #covering-elapsed { color: #cfd3d8; font-variant-numeric: tabular-nums; }
+  #ugv-status { margin-top: 7px; color: #ffb74d; font-size: 12px;
+                font-variant-numeric: tabular-nums; }
   #legend { position: absolute; bottom: 10px; left: 10px; background: rgba(20,22,26,0.75);
             padding: 8px 12px; border-radius: 6px; font-size: 12px; z-index: 2; }
   #legend .row { display: flex; align-items: center; gap: 6px; margin: 3px 0; }
@@ -101,6 +103,7 @@
           <span id="covering-elapsed">--:--</span>
         </div>
       </div>
+      <div id="ugv-status">UGV: NO ODOM</div>
     </div>
     <div id="legend"></div>
     <div id="marker-status"></div>

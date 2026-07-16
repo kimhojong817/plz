@@ -10,19 +10,19 @@ robots:
   # cf6/cf7 below just follow the same last-nibble pattern as a guess and are
   # UNVERIFIED -- check each one in cfclient before relying on it.
   cf6:
-    enabled: true
+    enabled: false
     uri: radio://0/80/2M/E7E7E7E7E6
     initial_position: [0.25, 0.25, 0.0]
     type: cf21
   cf7:
     enabled: true
     uri: radio://0/80/2M/E7E7E7E7E7
-    initial_position: [0.25, 1.75, 0.0]
+    initial_position: [0.25, 1.25, 0.0]
     type: cf21
   cf8:
     enabled: true
     uri: radio://0/80/2M/E7E7E7E7E8
-    initial_position: [0.25, 3.25, 0.0]
+    initial_position: [0.25, 2.25, 0.0]
     type: cf21
 
 robot_types:

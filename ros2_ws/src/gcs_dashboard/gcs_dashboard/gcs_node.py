@@ -9,6 +9,7 @@ as uav-ugv-cooperation/dashboard/dashboard_aruco.py, but with a 3D Three.js
 scene instead of a 2D SVG map.
 """
 import os
+import math
 import threading
 import time
 
@@ -20,10 +21,13 @@ from cv_bridge import CvBridge
 from flask import Flask, Response, jsonify, render_template
 from rclpy.node import Node
 from rclpy.qos import QoSDurabilityPolicy, QoSHistoryPolicy, QoSProfile, QoSReliabilityPolicy
+from rclpy.qos import qos_profile_sensor_data
 
 from mission_interfaces.msg import (
     CoveragePathArray, DroneProgressArray, DroneState, LinkStatusArray, MarkerDetection,
     ZoneAssignmentArray)
+from geometry_msgs.msg import PoseStamped
+from nav_msgs.msg import Odometry, Path
 from sensor_msgs.msg import Image
 from std_msgs.msg import String
 from std_srvs.srv import Trigger
@@ -56,6 +60,10 @@ class SharedState:
         # the video frame itself does). battery_voltage is 0.0 until the first
         # /{drone_id}/status message arrives.
         self.link_status = {}
+        self.ugv = None
+        self.ugv_local_path = []
+        self.ugv_mission_path = []
+        self.ugv_goal = None
 
     def update_drone(self, drone_id, x, y, z, yaw):
         with self._lock:
@@ -89,6 +97,22 @@ class SharedState:
         with self._lock:
             self.frames[drone_id] = jpeg_bytes
 
+    def update_ugv(self, state):
+        with self._lock:
+            self.ugv = state
+
+    def set_ugv_local_path(self, path):
+        with self._lock:
+            self.ugv_local_path = path
+
+    def set_ugv_mission_path(self, path):
+        with self._lock:
+            self.ugv_mission_path = path
+
+    def set_ugv_goal(self, goal):
+        with self._lock:
+            self.ugv_goal = goal
+
     def get_frame(self, drone_id):
         with self._lock:
             return self.frames.get(drone_id)
@@ -103,6 +127,10 @@ class SharedState:
                 'progress': dict(self.progress),
                 'mission_state': self.mission_state,
                 'link_status': dict(self.link_status),
+                'ugv': dict(self.ugv) if self.ugv else None,
+                'ugv_local_path': list(self.ugv_local_path),
+                'ugv_mission_path': list(self.ugv_mission_path),
+                'ugv_goal': dict(self.ugv_goal) if self.ugv_goal else None,
             }
 
 
@@ -117,10 +145,21 @@ class GcsNode(Node):
         self.declare_parameter('port', 5000)
         self.declare_parameter('mission_map_path', '')
         self.declare_parameter('true_markers_path', '')
+        self.declare_parameter('ugv_odom_topic', '/Odometry')
+        self.declare_parameter('ugv_local_path_topic', '/mppi_corridor_best_path')
+        self.declare_parameter('ugv_mission_path_topic', '/corridor_mission_path_7m')
+        self.declare_parameter('ugv_goal_topic', '/goal_pose')
+        self.declare_parameter('ugv_map_origin_x', 0.5)
+        self.declare_parameter('ugv_map_origin_y', 0.0)
+        self.declare_parameter('ugv_map_origin_yaw_deg', 0.0)
         self.drone_ids = list(self.get_parameter('drone_ids').value)
         self.port = self.get_parameter('port').value
         self.map_info = self._load_map_info(self.get_parameter('mission_map_path').value)
         self.all_markers = self._load_all_markers(self.get_parameter('true_markers_path').value)
+        self.ugv_map_origin_x = float(self.get_parameter('ugv_map_origin_x').value)
+        self.ugv_map_origin_y = float(self.get_parameter('ugv_map_origin_y').value)
+        self.ugv_map_origin_yaw = math.radians(
+            float(self.get_parameter('ugv_map_origin_yaw_deg').value))
 
         self.create_subscription(DroneState, '/states', self._on_state, 20)
         self.create_subscription(MarkerDetection, '/detections', self._on_detection, 20)
@@ -137,6 +176,18 @@ class GcsNode(Node):
         self.create_subscription(String, '/mission/state', self._on_mission_state, LATCHED_QOS)
         self.create_subscription(
             LinkStatusArray, '/mission/link_status', self._on_link_status, 10)
+        self.create_subscription(
+            Odometry, self.get_parameter('ugv_odom_topic').value,
+            self._on_ugv_odom, qos_profile_sensor_data)
+        self.create_subscription(
+            Path, self.get_parameter('ugv_local_path_topic').value,
+            self._on_ugv_local_path, 10)
+        self.create_subscription(
+            Path, self.get_parameter('ugv_mission_path_topic').value,
+            self._on_ugv_mission_path, 10)
+        self.create_subscription(
+            PoseStamped, self.get_parameter('ugv_goal_topic').value,
+            self._on_ugv_goal, LATCHED_QOS)
 
         for drone_id in self.drone_ids:
             self.create_subscription(
@@ -231,6 +282,59 @@ class GcsNode(Node):
             for s in msg.status
         }
         self.shared.set_link_status(link_status)
+
+    @staticmethod
+    def _quaternion_yaw(orientation):
+        return math.atan2(
+            2.0 * (orientation.w * orientation.z + orientation.x * orientation.y),
+            1.0 - 2.0 * (orientation.y * orientation.y + orientation.z * orientation.z),
+        )
+
+    def _ugv_to_map(self, x, y):
+        c = math.cos(self.ugv_map_origin_yaw)
+        s = math.sin(self.ugv_map_origin_yaw)
+        return (
+            self.ugv_map_origin_x + c * float(x) - s * float(y),
+            self.ugv_map_origin_y + s * float(x) + c * float(y),
+        )
+
+    def _on_ugv_odom(self, msg: Odometry):
+        x, y = self._ugv_to_map(
+            msg.pose.pose.position.x,
+            msg.pose.pose.position.y,
+        )
+        yaw = self._quaternion_yaw(msg.pose.pose.orientation) + self.ugv_map_origin_yaw
+        linear = float(msg.twist.twist.linear.x)
+        angular = float(msg.twist.twist.angular.z)
+        moving = abs(linear) > 0.02 or abs(angular) > 0.05
+        self.shared.update_ugv({
+            'x': x,
+            'y': y,
+            'yaw': yaw,
+            'linear_speed': linear,
+            'angular_speed': angular,
+            'status': 'MOVING' if moving else 'STOPPED',
+            'frame_id': msg.header.frame_id,
+        })
+
+    def _convert_ugv_path(self, msg: Path):
+        return [
+            list(self._ugv_to_map(
+                pose.pose.position.x,
+                pose.pose.position.y,
+            ))
+            for pose in msg.poses
+        ]
+
+    def _on_ugv_local_path(self, msg: Path):
+        self.shared.set_ugv_local_path(self._convert_ugv_path(msg))
+
+    def _on_ugv_mission_path(self, msg: Path):
+        self.shared.set_ugv_mission_path(self._convert_ugv_path(msg))
+
+    def _on_ugv_goal(self, msg: PoseStamped):
+        x, y = self._ugv_to_map(msg.pose.position.x, msg.pose.position.y)
+        self.shared.set_ugv_goal({'x': x, 'y': y})
 
     def _make_image_callback(self, drone_id):
         def callback(msg: Image):

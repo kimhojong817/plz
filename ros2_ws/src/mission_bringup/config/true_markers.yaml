@@ -3,22 +3,19 @@
 # see it, so the search stays "blind" just like it would be with real cameras.
 # Positions sit exactly on the coverage grid (coverage_line_spacing=0.5 cell centers,
 # i.e. n*0.5+0.25), so a marker is always dead-center of whichever cell the drone
-# visits, one marker per drone's zone plus one extra, all clear of the corner
-# obstacle_1 dead zone at x in [8,10], y in [5,6].
+# visits. The three markers are kept clear of both dead zones. Their shortest
+# visit order has one segment crossing obstacle_1, so the UGV local planner
+# must visibly route around it while every goal itself remains in free space.
 markers:
   - id: 1
-    x: 1.25
+    x: 3.50
     y: 0.75
     z: 0.0
   - id: 2
-    x: 1.25
-    y: 3.25
+    x: 2.25
+    y: 1.75
     z: 0.0
   - id: 3
     x: 3.25
-    y: 2.25
-    z: 0.0
-  - id: 4
-    x: 2.75
-    y: 3.25
+    y: 3.75
     z: 0.0

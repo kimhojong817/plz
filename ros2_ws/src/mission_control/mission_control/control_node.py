@@ -121,6 +121,13 @@ class DroneHandle:
         self.landing_sent = False
         self.landing_deadline = 0.0
         self.landed = False
+        self.path_waypoint_index = 0
+        self.active_waypoint_index = 0
+        self.leg_deadline = 0.0
+        self.takeoff_attempts = 0
+        self.takeoff_command_time = 0.0
+        self.takeoff_confirmed = False
+        self.takeoff_failed = False
 
         self.last_target_xy = (
             float(home_position[0]),
@@ -229,6 +236,10 @@ class ControlNode(Node):
             'start_positions_json',
             '{}',
         )
+        self.declare_parameter(
+            'command_mode',
+            'full_state',
+        )
 
         self.declare_parameter(
             'min_leg_duration',
@@ -243,8 +254,24 @@ class ControlNode(Node):
             2.0,
         )
         self.declare_parameter(
+            'takeoff_height',
+            0.0,
+        )
+        self.declare_parameter(
             'takeoff_settle_time',
             2.5,
+        )
+        self.declare_parameter(
+            'takeoff_stagger_time',
+            0.0,
+        )
+        self.declare_parameter(
+            'takeoff_min_altitude_ratio',
+            0.75,
+        )
+        self.declare_parameter(
+            'takeoff_max_attempts',
+            2,
         )
         self.declare_parameter(
             'land_duration',
@@ -275,6 +302,18 @@ class ControlNode(Node):
             self._parse_start_positions()
         )
 
+        self.command_mode = str(
+            self.get_parameter(
+                'command_mode'
+            ).value
+        )
+        if self.command_mode not in (
+                'full_state',
+                'high_level'):
+            raise RuntimeError(
+                'command_mode must be full_state or high_level'
+            )
+
         self.min_leg_duration = float(
             self.get_parameter(
                 'min_leg_duration'
@@ -290,10 +329,36 @@ class ControlNode(Node):
                 'takeoff_duration'
             ).value
         )
+        configured_takeoff_height = float(
+            self.get_parameter(
+                'takeoff_height'
+            ).value
+        )
         self.takeoff_settle_time = float(
             self.get_parameter(
                 'takeoff_settle_time'
             ).value
+        )
+        self.takeoff_stagger_time = max(
+            0.0,
+            float(
+                self.get_parameter(
+                    'takeoff_stagger_time'
+                ).value
+            ),
+        )
+        self.takeoff_min_altitude_ratio = max(
+            0.5,
+            min(
+                0.95,
+                float(self.get_parameter(
+                    'takeoff_min_altitude_ratio').value),
+            ),
+        )
+        self.takeoff_max_attempts = max(
+            1,
+            int(self.get_parameter(
+                'takeoff_max_attempts').value),
         )
         self.land_duration = float(
             self.get_parameter(
@@ -335,6 +400,11 @@ class ControlNode(Node):
             self.mission_map[
                 'uav_cruise_altitude'
             ]
+        )
+        self.takeoff_height = (
+            configured_takeoff_height
+            if configured_takeoff_height > 0.0
+            else self.cruise_altitude
         )
         self.coverage_line_spacing = float(
             self.mission_map[
@@ -418,6 +488,7 @@ class ControlNode(Node):
 
         self.detected_markers = {}
         self.live_xy = {}
+        self.live_z = {}
 
         self._start_requested = bool(
             self.get_parameter(
@@ -434,6 +505,8 @@ class ControlNode(Node):
         self.state = 'DECOMPOSE'
         self._phase_deadline = None
         self._takeoff_sent = False
+        self._takeoff_index = 0
+        self._next_takeoff_time = 0.0
         self._returning_sent = False
         self._land_sent = False
         self._return_home_not_before = 0.0
@@ -549,6 +622,9 @@ class ControlNode(Node):
         self.live_xy[message.drone_id] = (
             float(message.position.x),
             float(message.position.y),
+        )
+        self.live_z[message.drone_id] = float(
+            message.position.z
         )
 
     def _on_detection(self, message):
@@ -749,6 +825,13 @@ class ControlNode(Node):
             handle.landing_sent = False
             handle.landing_deadline = 0.0
             handle.landed = False
+            handle.path_waypoint_index = 0
+            handle.active_waypoint_index = 0
+            handle.leg_deadline = 0.0
+            handle.takeoff_attempts = 0
+            handle.takeoff_command_time = 0.0
+            handle.takeoff_confirmed = False
+            handle.takeoff_failed = False
 
             self.get_logger().info(
                 f'{drone_id}: home='
@@ -900,29 +983,118 @@ class ControlNode(Node):
         self._publish_progress()
 
     def _step_takeoff(self, now):
-        if not self._takeoff_sent:
-            for handle \
-                    in self.drones.values():
-                handle.send_takeoff(
-                    self.cruise_altitude,
-                    self.takeoff_duration,
-                )
+        handles = list(self.drones.values())
 
+        # Simulation keeps the original simultaneous, time-based takeoff.
+        if self.takeoff_stagger_time <= 0.0:
+            if not self._takeoff_sent:
+                for handle in handles:
+                    handle.send_takeoff(
+                        self.takeoff_height,
+                        self.takeoff_duration,
+                    )
+                self._takeoff_index = len(handles)
+                self._takeoff_sent = True
+                self._phase_deadline = (
+                    now
+                    + self.takeoff_duration
+                    + self.takeoff_settle_time
+                )
+                self.get_logger().info(
+                    'takeoff sent to all drones'
+                )
+                return
+
+            if now >= self._phase_deadline:
+                self._init_covering()
+                self._set_state('COVERING')
+            return
+
+        # Real hardware: command and confirm each vehicle independently.
+        if self._takeoff_sent:
+            if now < self._phase_deadline:
+                return
+            self._init_covering()
+            self._set_state('COVERING')
+            return
+
+        if self._takeoff_index >= len(handles):
             self._takeoff_sent = True
             self._phase_deadline = (
-                now
-                + self.takeoff_duration
-                + self.takeoff_settle_time
+                now + self.takeoff_settle_time
             )
-
             self.get_logger().info(
-                'takeoff sent to all drones'
+                'all drone takeoffs confirmed; settling'
             )
             return
 
-        if now >= self._phase_deadline:
-            self._init_covering()
-            self._set_state('COVERING')
+        handle = handles[self._takeoff_index]
+        altitude = self.live_z.get(handle.drone_id)
+        minimum_altitude = (
+            self.takeoff_height
+            * self.takeoff_min_altitude_ratio
+        )
+
+        if (
+                handle.takeoff_attempts > 0
+                and altitude is not None
+                and altitude >= minimum_altitude):
+            handle.takeoff_confirmed = True
+            self.get_logger().info(
+                f'{handle.drone_id} takeoff confirmed: '
+                f'z={altitude:.2f} m'
+            )
+            self._takeoff_index += 1
+            self._next_takeoff_time = (
+                now + self.takeoff_stagger_time
+            )
+            return
+
+        if handle.takeoff_attempts == 0:
+            if now < self._next_takeoff_time:
+                return
+            handle.send_takeoff(
+                self.takeoff_height,
+                self.takeoff_duration,
+            )
+            handle.takeoff_attempts = 1
+            handle.takeoff_command_time = now
+            self.get_logger().info(
+                f'takeoff sent to {handle.drone_id}, attempt=1'
+            )
+            return
+
+        confirmation_timeout = (
+            self.takeoff_duration
+            + self.takeoff_settle_time
+        )
+        if now - handle.takeoff_command_time < confirmation_timeout:
+            return
+
+        if handle.takeoff_attempts < self.takeoff_max_attempts:
+            handle.send_takeoff(
+                self.takeoff_height,
+                self.takeoff_duration,
+            )
+            handle.takeoff_attempts += 1
+            handle.takeoff_command_time = now
+            self.get_logger().warn(
+                f'{handle.drone_id} takeoff not confirmed; '
+                f'retrying attempt={handle.takeoff_attempts}'
+            )
+            return
+
+        self.get_logger().error(
+            f'{handle.drone_id} failed to reach '
+            f'{minimum_altitude:.2f} m after '
+            f'{handle.takeoff_attempts} attempts; skipping only this drone'
+        )
+        handle.takeoff_failed = True
+        handle.send_land(0.02, self.land_duration)
+        self._takeoff_index += 1
+        self._next_takeoff_time = (
+            now + self.takeoff_stagger_time
+        )
 
     def _init_covering(self):
         now = time.monotonic()
@@ -933,8 +1105,13 @@ class ControlNode(Node):
             handle.arrived_index = 0
             handle.visited_mask = set()
             handle.done = (
-                len(handle.waypoints) <= 1
+                handle.takeoff_failed
+                or len(handle.waypoints) <= 1
             )
+            handle.landed = handle.takeoff_failed
+            handle.path_waypoint_index = 0
+            handle.active_waypoint_index = 0
+            handle.leg_deadline = 0.0
 
             if handle.waypoints:
                 handle.last_target_xy = (
@@ -947,6 +1124,51 @@ class ControlNode(Node):
                 )
 
         self._publish_progress()
+
+    def _step_high_level_path(
+            self,
+            handle,
+            now):
+        """Advance one firmware-generated go_to leg without command jumps."""
+        if handle.leg_deadline > 0.0:
+            if now < handle.leg_deadline:
+                return
+
+            handle.path_waypoint_index = (
+                handle.active_waypoint_index
+            )
+            handle.leg_deadline = 0.0
+
+        next_index = (
+            handle.path_waypoint_index + 1
+        )
+        if next_index >= len(handle.waypoints):
+            handle.done = True
+            return
+
+        start_xy = handle.waypoints[
+            handle.path_waypoint_index
+        ]
+        target_xy = handle.waypoints[next_index]
+        distance = dist2d(start_xy, target_xy)
+        duration = max(
+            self.min_leg_duration,
+            distance / self.cruise_speed,
+        )
+
+        handle.send_go_to(
+            (
+                target_xy[0],
+                target_xy[1],
+                self.cruise_altitude,
+            ),
+            0.0,
+            duration,
+        )
+        handle.active_waypoint_index = next_index
+        handle.leg_deadline = (
+            now + duration + self.leg_settle_margin
+        )
 
     @staticmethod
     def _interpolate_path(
@@ -1079,7 +1301,8 @@ class ControlNode(Node):
                 continue
 
             if handle.done:
-                handle.send_notify_setpoints_stop()
+                if self.command_mode == 'full_state':
+                    handle.send_notify_setpoints_stop()
                 handle.send_land(0.02, self.land_duration)
                 handle.landing_sent = True
                 handle.landing_deadline = (
@@ -1088,6 +1311,16 @@ class ControlNode(Node):
                 self.get_logger().info(
                     f'{handle.drone_id} coverage complete; landing now'
                 )
+                continue
+
+            if self.command_mode == 'high_level':
+                self._step_high_level_path(
+                    handle,
+                    now,
+                )
+                if self._update_visited_cells(
+                        handle):
+                    progress_changed = True
                 continue
 
             elapsed = (

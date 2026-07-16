@@ -155,11 +155,14 @@ class GcsScene {
     this.markerGroup = new THREE.Group(); this.scene.add(this.markerGroup);
     this.droneGroup = new THREE.Group(); this.scene.add(this.droneGroup);
     this.tetherGroup = new THREE.Group(); this.scene.add(this.tetherGroup);
+    this.ugvPathGroup = new THREE.Group(); this.scene.add(this.ugvPathGroup);
+    this.ugvGroup = new THREE.Group(); this.scene.add(this.ugvGroup);
 
     this.droneMeshes = {};
     this.tethers = {}; // dashed line from each drone's ground point up to its flying position
     this.markerMeshes = {};
     this.placeholderMeshes = {}; // sim-only "not found yet" ground-truth markers
+    this.ugvMesh = null;
     this._lastZonesCacheKey = null;
     this._lastPlannedPathsKey = null;
 
@@ -456,6 +459,59 @@ class GcsScene {
     });
   }
 
+  setUgv(ugv, localPath, missionPath, goal) {
+    clearGroup(this.ugvPathGroup);
+
+    const addPath = (points, color, dashed, lift) => {
+      if (!points || points.length < 2) return;
+      const geom = new THREE.BufferGeometry().setFromPoints(
+        points.map(([x, y]) => w2t(x, y, lift)));
+      const mat = dashed
+        ? new THREE.LineDashedMaterial({ color, dashSize: 0.12, gapSize: 0.08 })
+        : new THREE.LineBasicMaterial({ color });
+      const line = new THREE.Line(geom, mat);
+      if (dashed) line.computeLineDistances();
+      this.ugvPathGroup.add(line);
+    };
+
+    // Full goal sequence below, current obstacle-aware local plan above it.
+    addPath(missionPath, 0xffcc33, true, 0.035);
+    addPath(localPath, 0x00ff66, false, 0.05);
+
+    if (goal) {
+      const ring = lineLoopFromPoints(circlePoints(goal.x, goal.y, 0.13), 0xffcc33, 0.055);
+      const label = makeTextSprite('UGV GOAL', '#ffcc33');
+      label.position.copy(w2t(goal.x, goal.y, 0.28));
+      this.ugvPathGroup.add(ring);
+      this.ugvPathGroup.add(label);
+    }
+
+    if (!ugv) {
+      if (this.ugvMesh) {
+        this.ugvGroup.remove(this.ugvMesh);
+        this.ugvMesh = null;
+      }
+      return;
+    }
+
+    if (!this.ugvMesh) {
+      const body = new THREE.Mesh(
+        new THREE.BoxGeometry(0.58, 0.16, 0.42),
+        new THREE.MeshBasicMaterial({ color: 0xffa000 }));
+      const heading = new THREE.AxesHelper(0.42);
+      heading.material.depthTest = false;
+      heading.scale.x = -1;
+      body.add(heading);
+      const label = makeTextSprite('UGV', '#ffa000');
+      label.position.set(0, 0.34, 0);
+      body.add(label);
+      this.ugvGroup.add(body);
+      this.ugvMesh = body;
+    }
+    this.ugvMesh.position.copy(w2t(ugv.x, ugv.y, 0.10));
+    this.ugvMesh.rotation.set(0, ugv.yaw, 0);
+  }
+
   render() {
     this.controls.update();
     this.renderer.render(this.scene, this.camera);
@@ -667,6 +723,21 @@ function main() {
       safeCall('setVisitedPaths', () => gcsScene.setVisitedPaths(state.paths || {}, state.progress || {}));
       safeCall('setMarkers', () => gcsScene.setMarkers(state.markers || []));
       safeCall('setDrones', () => gcsScene.setDrones(state.drones || [], zoneColors));
+      safeCall('setUgv', () => gcsScene.setUgv(
+        state.ugv,
+        state.ugv_local_path || [],
+        state.ugv_mission_path || [],
+        state.ugv_goal));
+      safeCall('ugv-status', () => {
+        const el = document.getElementById('ugv-status');
+        if (!state.ugv) {
+          el.textContent = 'UGV: NO ODOM';
+          return;
+        }
+        el.textContent = `UGV: ${state.ugv.status}  ` +
+          `(${state.ugv.x.toFixed(2)}, ${state.ugv.y.toFixed(2)})  ` +
+          `v=${state.ugv.linear_speed.toFixed(2)}  ω=${state.ugv.angular_speed.toFixed(2)}`;
+      });
       safeCall('marker-status', () => {
         const found = (state.markers || []).slice().sort((a, b) => a.id - b.id);
         const countText = totalMarkerCount != null

@@ -190,6 +190,15 @@ def _build(_context, *args, **kwargs):
         parameters=[{
             'mission_map_path': mission_map_path,
             'drone_ids': drone_ids,
+            'command_mode': 'high_level',
+            # Reach the 0.60 m cruise altitude directly without overshoot.
+            'takeoff_height': 0.60,
+            'takeoff_duration': 2.0,
+            'takeoff_settle_time': 3.0,
+            'takeoff_stagger_time': 0.7,
+            'takeoff_max_attempts': 3,
+            'min_leg_duration': 2.0,
+            'leg_settle_margin': 0.35,
             'start_immediately': False,
             'start_positions_json': json.dumps(
                 start_positions
@@ -219,6 +228,9 @@ def _build(_context, *args, **kwargs):
             'mission_map_path': mission_map_path,
             'true_markers_path': true_markers_path,
             'port': 5000,
+            'ugv_map_origin_x': 0.5,
+            'ugv_map_origin_y': 0.0,
+            'ugv_map_origin_yaw_deg': 0.0,
         }],
     )
 
