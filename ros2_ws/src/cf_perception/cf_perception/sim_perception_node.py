@@ -21,6 +21,7 @@ import math
 
 import rclpy
 import yaml
+from geometry_msgs.msg import PoseStamped
 from rclpy.node import Node
 from rclpy.time import Time
 
@@ -79,6 +80,15 @@ class SimPerceptionNode(Node):
 
         self.states_pub = self.create_publisher(DroneState, '/states', 10)
         self.detections_pub = self.create_publisher(MarkerDetection, '/detections', 10)
+        self.pose_received = set()
+        self.pose_subscriptions = []
+        for drone_id in self.drone_ids:
+            self.pose_subscriptions.append(self.create_subscription(
+                PoseStamped,
+                f'/{drone_id}/pose',
+                lambda message, did=drone_id: self._on_pose(did, message),
+                20,
+            ))
 
         self.tf_buffer = Buffer()
         self.tf_listener = TransformListener(self.tf_buffer, self)
@@ -92,6 +102,8 @@ class SimPerceptionNode(Node):
 
     def _on_tf_poll(self):
         for drone_id in self.drone_ids:
+            if drone_id in self.pose_received:
+                continue
             try:
                 tf = self.tf_buffer.lookup_transform(self.world_frame, drone_id, Time())
             except (LookupException, ConnectivityException, ExtrapolationException):
@@ -99,14 +111,33 @@ class SimPerceptionNode(Node):
             self._on_transform(drone_id, tf)
 
     def _on_transform(self, drone_id, tf):
-        x = tf.transform.translation.x
-        y = tf.transform.translation.y
-        z = tf.transform.translation.z
-        yaw = quat_to_yaw(tf.transform.rotation)
+        self._publish_state_and_detections(
+            drone_id,
+            tf.header,
+            tf.transform.translation,
+            tf.transform.rotation,
+        )
+
+    def _on_pose(self, drone_id, message):
+        self.pose_received.add(drone_id)
+        self._publish_state_and_detections(
+            drone_id,
+            message.header,
+            message.pose.position,
+            message.pose.orientation,
+        )
+
+    def _publish_state_and_detections(
+            self, drone_id, header, position, orientation):
+        x = position.x
+        y = position.y
+        z = position.z
+        yaw = quat_to_yaw(orientation)
 
         state = DroneState()
-        state.header.stamp = tf.header.stamp
-        state.header.frame_id = self.world_frame
+        state.header = header
+        if not state.header.frame_id:
+            state.header.frame_id = self.world_frame
         state.drone_id = drone_id
         state.position.x = x
         state.position.y = y

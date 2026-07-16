@@ -1,48 +1,56 @@
 #!/usr/bin/env python3
-"""Mission state machine using onboard Crazyflie trajectories.
+"""Central SCoPP mission controller.
 
-The coverage path is planned on the Jetson, converted once into degree-7
-polynomial pieces, uploaded to each Crazyflie, and executed by the onboard
-high-level commander. No low-level /cmd_full_state stream is used during
-coverage, so YOLO/GCS/CPU load cannot starve the flight setpoint stream.
-
-The node keeps the existing ROS mission topics and GCS services. It also:
-- compresses collinear grid-cell waypoints before trajectory generation;
-- uses a seventh-order smoothstep with zero velocity/acceleration/jerk at
-  segment endpoints;
-- monitors measured flight state and commands a safety land when a drone
-  repeatedly leaves the configured flight envelope;
-- performs a final same-drone spatial duplicate guard on marker reports.
+Key behavior:
+    - crazyflies.yaml starts are supplied by sim/real launch as JSON.
+    - The starts seed SCoPP and remain the physical RETURN_HOME positions.
+    - After takeoff, each drone first transits to its first coverage cell.
+    - Detections are accumulated throughout coverage without rover dispatch.
+    - /mission/markers is published once after return home and landing.
 """
+
+import json
 import math
 import time
 
 import rclpy
 import yaml
-from rclpy.node import Node
-from rclpy.qos import QoSDurabilityPolicy, QoSHistoryPolicy, QoSProfile, QoSReliabilityPolicy
-
 from builtin_interfaces.msg import Duration as DurationMsg
-from crazyflie_interfaces.msg import TrajectoryPolynomialPiece
+from crazyflie_interfaces.msg import FullState
 from crazyflie_interfaces.srv import (
     GoTo,
     Land,
-    StartTrajectory,
+    NotifySetpointsStop,
     Takeoff,
-    UploadTrajectory,
 )
 from geometry_msgs.msg import Point, Point32
 from geometry_msgs.msg import Polygon as PolygonMsg
 from geometry_msgs.msg import PoseStamped
 from mission_interfaces.msg import (
-    CoveragePath, CoveragePathArray, DroneProgress, DroneProgressArray,
-    MarkerDetection, MarkerRecord, MarkerRecordArray, ZoneAssignment, ZoneAssignmentArray,
+    CoveragePath,
+    CoveragePathArray,
+    DroneProgress,
+    DroneProgressArray,
+    DroneState,
+    MarkerDetection,
+    MarkerRecord,
+    MarkerRecordArray,
+    ZoneAssignment,
+    ZoneAssignmentArray,
 )
 from nav_msgs.msg import Path
+from rclpy.node import Node
+from rclpy.qos import (
+    QoSDurabilityPolicy,
+    QoSHistoryPolicy,
+    QoSProfile,
+    QoSReliabilityPolicy,
+)
 from std_msgs.msg import String
-from std_srvs.srv import Empty, Trigger
+from std_srvs.srv import Trigger
 
-from mission_control.mission_planner import plan_zones
+from mission_control.mission_planner import plan_mission
+
 
 LATCHED_QOS = QoSProfile(
     depth=1,
@@ -53,88 +61,108 @@ LATCHED_QOS = QoSProfile(
 
 
 def seconds_to_duration_msg(seconds):
-    seconds = max(0.0, seconds)
-    d = DurationMsg()
-    d.sec = int(seconds)
-    d.nanosec = int((seconds - int(seconds)) * 1e9)
-    return d
+    safe_seconds = max(0.0, float(seconds))
+
+    duration = DurationMsg()
+    duration.sec = int(safe_seconds)
+    duration.nanosec = int(
+        (safe_seconds - float(duration.sec)) * 1.0e9
+    )
+    return duration
 
 
-def dist2d(a, b):
-    return math.hypot(a[0] - b[0], a[1] - b[1])
+def dist2d(first, second):
+    return math.hypot(
+        first[0] - second[0],
+        first[1] - second[1],
+    )
 
 
 class DroneHandle:
-    """Per-drone high-level commander clients and trajectory state."""
-
-    TRAJECTORY_ID = 1
+    """ROS interfaces and mission state owned by one Crazyflie."""
 
     def __init__(self, node, drone_id, home_position):
         self.node = node
         self.drone_id = str(drone_id)
         self.home_position = tuple(home_position)
+
         prefix = '/' + self.drone_id
 
         self.takeoff_client = node.create_client(
-            Takeoff, prefix + '/takeoff')
+            Takeoff,
+            prefix + '/takeoff',
+        )
         self.land_client = node.create_client(
-            Land, prefix + '/land')
+            Land,
+            prefix + '/land',
+        )
         self.go_to_client = node.create_client(
-            GoTo, prefix + '/go_to')
-        self.upload_trajectory_client = node.create_client(
-            UploadTrajectory, prefix + '/upload_trajectory')
-        self.start_trajectory_client = node.create_client(
-            StartTrajectory, prefix + '/start_trajectory')
-        self.emergency_client = node.create_client(
-            Empty, prefix + '/emergency')
+            GoTo,
+            prefix + '/go_to',
+        )
+        self.notify_setpoints_stop_client = node.create_client(
+            NotifySetpointsStop,
+            prefix + '/notify_setpoints_stop',
+        )
+        self.cmd_full_state_pub = node.create_publisher(
+            FullState,
+            prefix + '/cmd_full_state',
+            1,
+        )
 
-        # Original cell-center path used for GCS progress.
         self.waypoints = []
-
-        # Collinearity-compressed path used for onboard trajectory execution.
-        self.flight_waypoints = []
-        self.trajectory_pieces = []
-        self.trajectory_duration = 0.0
-        self.upload_future = None
-        self.start_future = None
+        self.cum_dist = [0.0]
         self.covering_start_time = None
-
         self.visited_mask = set()
         self.arrived_index = 0
         self.done = False
+        self.landing_sent = False
+        self.landing_deadline = 0.0
+        self.landed = False
+
         self.last_target_xy = (
             float(home_position[0]),
             float(home_position[1]),
         )
 
-    def wait_for_services(self, node, timeout_sec):
-        for client, name in (
+    def wait_for_services(self, timeout_sec):
+        clients = (
             (self.takeoff_client, 'takeoff'),
             (self.land_client, 'land'),
             (self.go_to_client, 'go_to'),
-            (self.upload_trajectory_client, 'upload_trajectory'),
-            (self.start_trajectory_client, 'start_trajectory'),
-        ):
-            if not client.wait_for_service(timeout_sec=timeout_sec):
-                raise RuntimeError(
-                    f'{self.drone_id}/{name} service not available after '
-                    f'{timeout_sec}s (is crazyflie_server running?)')
+            (
+                self.notify_setpoints_stop_client,
+                'notify_setpoints_stop',
+            ),
+        )
+
+        for client, service_name in clients:
+            if not client.wait_for_service(
+                    timeout_sec=timeout_sec):
+                self.node.get_logger().warn(
+                    f'{self.drone_id}/{service_name} unavailable '
+                    f'after {timeout_sec:.1f}s'
+                )
 
     def send_takeoff(self, height, duration):
         request = Takeoff.Request()
         request.group_mask = 0
         request.height = float(height)
-        request.duration = seconds_to_duration_msg(duration)
-        return self.takeoff_client.call_async(request)
+        request.duration = seconds_to_duration_msg(
+            duration
+        )
+        self.takeoff_client.call_async(request)
 
     def send_land(self, height, duration):
         request = Land.Request()
         request.group_mask = 0
         request.height = float(height)
-        request.duration = seconds_to_duration_msg(duration)
-        return self.land_client.call_async(request)
+        request.duration = seconds_to_duration_msg(
+            duration
+        )
+        self.land_client.call_async(request)
 
-    def send_go_to(self, xyz, yaw_rad, duration):
+    def send_go_to(self, xyz, yaw_deg, duration):
         request = GoTo.Request()
         request.group_mask = 0
         request.relative = False
@@ -143,705 +171,1099 @@ class DroneHandle:
             y=float(xyz[1]),
             z=float(xyz[2]),
         )
-        request.yaw = float(yaw_rad)
-        request.duration = seconds_to_duration_msg(duration)
-        self.last_target_xy = (float(xyz[0]), float(xyz[1]))
-        return self.go_to_client.call_async(request)
+        request.yaw = float(yaw_deg)
+        request.duration = seconds_to_duration_msg(
+            duration
+        )
 
-    def upload_trajectory(self):
-        request = UploadTrajectory.Request()
-        request.trajectory_id = self.TRAJECTORY_ID
-        request.piece_offset = 0
-        request.pieces = list(self.trajectory_pieces)
-        self.upload_future = self.upload_trajectory_client.call_async(
-            request)
-        return self.upload_future
+        self.go_to_client.call_async(request)
 
-    def start_trajectory(self):
-        request = StartTrajectory.Request()
+        self.last_target_xy = (
+            float(xyz[0]),
+            float(xyz[1]),
+        )
+
+    def send_cmd_full_state(self, xy, z):
+        message = FullState()
+        message.header.stamp = (
+            self.node.get_clock().now().to_msg()
+        )
+        message.header.frame_id = 'map'
+
+        message.pose.position.x = float(xy[0])
+        message.pose.position.y = float(xy[1])
+        message.pose.position.z = float(z)
+        message.pose.orientation.w = 1.0
+
+        self.cmd_full_state_pub.publish(message)
+
+        self.last_target_xy = (
+            float(xy[0]),
+            float(xy[1]),
+        )
+
+    def send_notify_setpoints_stop(
+            self,
+            remain_valid_millisecs=100):
+        request = NotifySetpointsStop.Request()
         request.group_mask = 0
-        request.trajectory_id = self.TRAJECTORY_ID
-        request.timescale = 1.0
-        request.reversed = False
-        request.relative = False
-        self.start_future = self.start_trajectory_client.call_async(
-            request)
-        return self.start_future
-
-    def send_emergency(self):
-        self.emergency_client.call_async(Empty.Request())
+        request.remain_valid_millisecs = int(
+            remain_valid_millisecs
+        )
+        self.notify_setpoints_stop_client.call_async(
+            request
+        )
 
 
 class ControlNode(Node):
+    """Timer-driven non-blocking UAV mission controller."""
 
     def __init__(self):
         super().__init__('control_node')
 
         self.declare_parameter('mission_map_path', '')
-        # crazyswarm2's crazyflies.yaml (its `enabled` robots) is the single
-        # source of truth for which drones fly -- sim.launch.py/real.launch.py
-        # read it and pass the enabled id list in as this parameter.
         self.declare_parameter('drone_ids', ['cf6'])
-        self.declare_parameter('min_leg_duration', 1.5)
-        self.declare_parameter('leg_settle_margin', 0.5)
-        self.declare_parameter('takeoff_duration', 2.0)
-        self.declare_parameter('takeoff_settle_time', 2.5)
-        self.declare_parameter('land_duration', 2.5)
-        self.declare_parameter('land_settle_time', 3.0)
-        self.declare_parameter('start_immediately', False)
-        self.declare_parameter('dead_zone_margin', 0.15)
-        self.declare_parameter('arrival_radius', 0.25)
-        self.declare_parameter('trajectory_settle_time', 1.0)
-        self.declare_parameter('safety_boundary_margin', 0.75)
-        self.declare_parameter('safety_violation_ticks', 3)
+        self.declare_parameter(
+            'start_positions_json',
+            '{}',
+        )
 
-        self.drone_ids = list(self.get_parameter('drone_ids').value)
-        self.min_leg_duration = self.get_parameter('min_leg_duration').value
-        self.leg_settle_margin = self.get_parameter('leg_settle_margin').value
-        self.takeoff_duration = self.get_parameter('takeoff_duration').value
-        self.takeoff_settle_time = self.get_parameter('takeoff_settle_time').value
-        self.land_duration = self.get_parameter('land_duration').value
-        self.land_settle_time = self.get_parameter('land_settle_time').value
-        self.arrival_radius = self.get_parameter('arrival_radius').value
-        self.dead_zone_margin = self.get_parameter('dead_zone_margin').value
-        self.trajectory_settle_time = float(
-            self.get_parameter('trajectory_settle_time').value)
-        self.safety_boundary_margin = float(
-            self.get_parameter('safety_boundary_margin').value)
-        self.safety_violation_ticks = max(
-            1, int(self.get_parameter('safety_violation_ticks').value))
+        self.declare_parameter(
+            'min_leg_duration',
+            1.5,
+        )
+        self.declare_parameter(
+            'leg_settle_margin',
+            0.5,
+        )
+        self.declare_parameter(
+            'takeoff_duration',
+            2.0,
+        )
+        self.declare_parameter(
+            'takeoff_settle_time',
+            2.5,
+        )
+        self.declare_parameter(
+            'land_duration',
+            2.5,
+        )
+        self.declare_parameter(
+            'land_settle_time',
+            3.0,
+        )
+        self.declare_parameter(
+            'start_immediately',
+            False,
+        )
+        self.declare_parameter(
+            'dead_zone_margin',
+            0.15,
+        )
+        self.declare_parameter(
+            'arrival_radius',
+            0.25,
+        )
 
-        mission_map_path = self.get_parameter('mission_map_path').value
+        self.drone_ids = list(
+            self.get_parameter('drone_ids').value
+        )
+
+        self.start_positions = (
+            self._parse_start_positions()
+        )
+
+        self.min_leg_duration = float(
+            self.get_parameter(
+                'min_leg_duration'
+            ).value
+        )
+        self.leg_settle_margin = float(
+            self.get_parameter(
+                'leg_settle_margin'
+            ).value
+        )
+        self.takeoff_duration = float(
+            self.get_parameter(
+                'takeoff_duration'
+            ).value
+        )
+        self.takeoff_settle_time = float(
+            self.get_parameter(
+                'takeoff_settle_time'
+            ).value
+        )
+        self.land_duration = float(
+            self.get_parameter(
+                'land_duration'
+            ).value
+        )
+        self.land_settle_time = float(
+            self.get_parameter(
+                'land_settle_time'
+            ).value
+        )
+        self.dead_zone_margin = float(
+            self.get_parameter(
+                'dead_zone_margin'
+            ).value
+        )
+        self.arrival_radius = float(
+            self.get_parameter(
+                'arrival_radius'
+            ).value
+        )
+
+        mission_map_path = str(
+            self.get_parameter(
+                'mission_map_path'
+            ).value
+        )
+
         if not mission_map_path:
             raise RuntimeError(
-                'mission_control requires the mission_map_path parameter '
-                '(path to mission_map.yaml)')
-        self.mission_map = self._load_mission_map(mission_map_path)
-        self.trajectory_settle_time = float(
+                'mission_map_path is required'
+            )
+
+        self.mission_map = self._load_mission_map(
+            mission_map_path
+        )
+
+        self.cruise_altitude = float(
+            self.mission_map[
+                'uav_cruise_altitude'
+            ]
+        )
+        self.coverage_line_spacing = float(
+            self.mission_map[
+                'coverage_line_spacing'
+            ]
+        )
+        self.cruise_speed = float(
             self.mission_map.get(
-                'trajectory_settle_time',
-                self.trajectory_settle_time,
+                'cruise_speed',
+                0.3,
             )
         )
-        self.safety_boundary_margin = float(
+        self.coverage_profile = str(
             self.mission_map.get(
-                'safety_boundary_margin',
-                self.safety_boundary_margin,
-            )
-        )
-        self.cruise_altitude = float(self.mission_map['uav_cruise_altitude'])
-        self.coverage_line_spacing = float(self.mission_map['coverage_line_spacing'])
-        # Desired peak speed for the onboard polynomial trajectory.
-        # The segment duration accounts for the 7th-order smoothstep's
-        # derivative peak, so the actual peak speed stays near this value.
-        self.cruise_speed = max(
-            0.05, float(self.mission_map.get('cruise_speed', 0.20)))
-        self.safety_max_altitude = float(
-            self.mission_map.get(
-                'safety_max_altitude',
-                self.cruise_altitude + 0.60,
+                'coverage_profile',
+                'paper_nn',
             )
         )
 
+        if self.cruise_speed <= 0.0:
+            raise RuntimeError(
+                'cruise_speed must be positive'
+            )
+
         self.drones = {}
-        # home_position here is just a startup placeholder -- _do_plan() below
-        # overwrites it with the actual first waypoint of whatever zone this
-        # drone ends up assigned, once that's known (see mission_planner.plan_zones).
+
         for drone_id in self.drone_ids:
-            handle = DroneHandle(self, drone_id, [0.0, 0.0, 0.0])
-            handle.wait_for_services(self, timeout_sec=5.0)
+            home_position = self.start_positions[
+                drone_id
+            ]
+
+            handle = DroneHandle(
+                self,
+                drone_id,
+                home_position,
+            )
+            handle.wait_for_services(
+                timeout_sec=5.0
+            )
+
             self.drones[drone_id] = handle
 
         self.zones_pub = self.create_publisher(
-            ZoneAssignmentArray, '/mission/zones', LATCHED_QOS)
+            ZoneAssignmentArray,
+            '/mission/zones',
+            LATCHED_QOS,
+        )
         self.paths_pub = self.create_publisher(
-            CoveragePathArray, '/mission/coverage_paths', LATCHED_QOS)
+            CoveragePathArray,
+            '/mission/coverage_paths',
+            LATCHED_QOS,
+        )
         self.markers_pub = self.create_publisher(
-            MarkerRecordArray, '/mission/markers', LATCHED_QOS)
-        # Latched: state transitions (PREPARE -> AWAITING_START -> ...)
-        # are each published exactly once on entry (_set_state), not repeated
-        # on a timer -- a plain non-latched publisher means any GCS that
-        # (re)connects after a transition already happened just never sees it
-        # and sits on the SharedState default ('UNKNOWN') forever, even though
-        # control_node's own log clearly shows it reached e.g. AWAITING_START.
-        self.state_pub = self.create_publisher(String, '/mission/state', LATCHED_QOS)
-        # Authoritative "how far along its path is each drone" feed for the GCS --
-        # this used to be *guessed* client-side from nearest-waypoint distance,
-        # which is unreliable on a zig-zag path (many waypoints can be spatially
-        # close to the current position without actually being "next"). control_node
-        # already tracks the real wp_index itself, so it's simplest to just publish it.
-        self.progress_pub = self.create_publisher(DroneProgressArray, '/mission/progress', 10)
+            MarkerRecordArray,
+            '/mission/markers',
+            LATCHED_QOS,
+        )
+        self.state_pub = self.create_publisher(
+            String,
+            '/mission/state',
+            LATCHED_QOS,
+        )
+        self.progress_pub = self.create_publisher(
+            DroneProgressArray,
+            '/mission/progress',
+            10,
+        )
 
         self.detections_sub = self.create_subscription(
-            MarkerDetection, '/detections', self._on_detection, 10)
-        self.detected_markers = {}  # canonical marker_id -> (x, y, z)
-        self.marker_sources = {}    # canonical marker_id -> drone_id
+            MarkerDetection,
+            '/detections',
+            self._on_detection,
+            10,
+        )
+        self.states_sub = self.create_subscription(
+            DroneState,
+            '/states',
+            self._on_drone_state,
+            20,
+        )
 
-        # Real measured position per drone (from /states, same feed cf_perception
-        # publishes for the GCS). Used instead of blindly assuming a drone has
-        # already reached the last commanded target -- if sim/real timing runs
-        # faster or slower than our wall-clock leg-duration estimate, computing
-        # the next leg's distance from a *wrong* assumed start point produces a
-        # too-short duration for the real distance still left to cover, which
-        # crazyswarm2's own go_to docs warn drives an unstable/runaway trajectory.
-        # Flight monitoring subscribes directly to crazyflie_server pose
-        # topics. It does not depend on the Docker perception process.
-        self.live_xy = {}   # drone_id -> (x, y)
-        self.live_xyz = {}  # drone_id -> (x, y, z)
-        self.live_state_time = {}  # drone_id -> monotonic timestamp
-        self._safety_violations = {
-            drone_id: 0 for drone_id in self.drone_ids}
-        self.pose_subscriptions = []
-        for drone_id in self.drone_ids:
-            self.pose_subscriptions.append(
-                self.create_subscription(
-                    PoseStamped,
-                    f'/{drone_id}/pose',
-                    self._make_pose_callback(drone_id),
-                    20,
-                )
-            )
+        self.detected_markers = {}
+        self.live_xy = {}
 
-        self._start_requested = self.get_parameter('start_immediately').value
-        self.start_srv = self.create_service(Trigger, '/mission/start', self._on_start_request)
+        self._start_requested = bool(
+            self.get_parameter(
+                'start_immediately'
+            ).value
+        )
 
-        # Emergency kill switch (GCS button / 'k' key). Once tripped it cuts all
-        # motors and permanently freezes the FSM -- there is no un-kill; recover
-        # by restarting the mission stack.
-        self._killed = False
-        self.kill_srv = self.create_service(Trigger, '/mission/kill', self._on_kill_request)
+        self.start_srv = self.create_service(
+            Trigger,
+            '/mission/start',
+            self._on_start_request,
+        )
 
-        self.state = 'PREPARE'
+        self.state = 'DECOMPOSE'
         self._phase_deadline = None
         self._takeoff_sent = False
-        self._align_sent = False
-        self._trajectory_started = False
-        self._trajectory_start_sent = False
-        self._trajectory_start_request_time = None
-        self._upload_deadline = None
+        self._coverage_transit_sent = False
+        self._returning_sent = False
         self._land_sent = False
-        self._safety_land_sent = False
-        self._upload_started = False
+        self._return_home_not_before = 0.0
 
-        self.timer = self.create_timer(0.1, self._tick)
-        self.get_logger().info('control_node started, state=PREPARE')
+        self.mission_plans = {}
+        self.zone_cells = {}
 
-    # ---- setup -----------------------------------------------------
-    def _load_mission_map(self, path):
-        with open(path, 'r') as f:
-            data = yaml.safe_load(f)
+        self.timer = self.create_timer(
+            0.1,
+            self._tick,
+        )
+
+        self.get_logger().info(
+            'control_node started, state=DECOMPOSE'
+        )
+        self.get_logger().info(
+            'configured physical starts: '
+            f'{self.start_positions}'
+        )
+
+    def _parse_start_positions(self):
+        raw_value = str(
+            self.get_parameter(
+                'start_positions_json'
+            ).value
+        ).strip()
+
+        if not raw_value or raw_value == '{}':
+            raise RuntimeError(
+                'start_positions_json is required; '
+                'sim.launch.py and real.launch.py must '
+                'pass crazyflies.yaml initial_position'
+            )
+
+        try:
+            decoded = json.loads(raw_value)
+        except json.JSONDecodeError as exception:
+            raise RuntimeError(
+                'invalid start_positions_json: '
+                f'{exception}'
+            ) from exception
+
+        if not isinstance(decoded, dict):
+            raise RuntimeError(
+                'start_positions_json must be a dictionary'
+            )
+
+        normalized = {}
+
+        for drone_id in self.drone_ids:
+            if drone_id not in decoded:
+                raise RuntimeError(
+                    f'start position missing for {drone_id}'
+                )
+
+            position = decoded[drone_id]
+
+            if (
+                    not isinstance(position, (list, tuple))
+                    or len(position) != 3):
+                raise RuntimeError(
+                    f'start position for {drone_id} '
+                    f'must be [x, y, z]: {position}'
+                )
+
+            x = float(position[0])
+            y = float(position[1])
+            z = float(position[2])
+
+            if not all(
+                    math.isfinite(value)
+                    for value in (x, y, z)):
+                raise RuntimeError(
+                    f'non-finite start for {drone_id}: '
+                    f'{position}'
+                )
+
+            normalized[drone_id] = (
+                x,
+                y,
+                z,
+            )
+
+        return normalized
+
+    @staticmethod
+    def _load_mission_map(path):
+        with open(
+                path,
+                'r',
+                encoding='utf-8') as map_file:
+            data = yaml.safe_load(map_file)
+
+        if not isinstance(data, dict):
+            raise RuntimeError(
+                f'invalid mission map: {path}'
+            )
+
         return data
 
     def _set_state(self, new_state):
-        self.get_logger().info(f'mission state: {self.state} -> {new_state}')
-        self.state = new_state
-        self.state_pub.publish(String(data=new_state))
-
-    # ---- callbacks ---------------------------------------------------
-    def _make_pose_callback(self, drone_id):
-        def callback(message):
-            xyz = (
-                float(message.pose.position.x),
-                float(message.pose.position.y),
-                float(message.pose.position.z),
-            )
-            self.live_xy[drone_id] = xyz[:2]
-            self.live_xyz[drone_id] = xyz
-            self.live_state_time[drone_id] = (
-                time.monotonic())
-        return callback
-
-    def _on_detection(self, msg):
-        """Store canonical marker identities from the perception registry.
-
-        Mission control does not apply a spatial radius, per-drone quota, or
-        object-count assumption. Arbitrary nearby objects remain independent.
-        """
-        marker_id = int(msg.marker_id)
-        position = (
-            float(msg.position.x),
-            float(msg.position.y),
-            float(msg.position.z),
+        self.get_logger().info(
+            f'mission state: '
+            f'{self.state} -> {new_state}'
         )
-        source = str(msg.drone_id)
+
+        self.state = str(new_state)
+        self.state_pub.publish(
+            String(data=self.state)
+        )
+
+    def _on_drone_state(self, message):
+        self.live_xy[message.drone_id] = (
+            float(message.position.x),
+            float(message.position.y),
+        )
+
+    def _on_detection(self, message):
+        marker_id = int(
+            message.marker_id
+        )
 
         if marker_id in self.detected_markers:
-            # A repeated report for the same canonical ID is an update, not a
-            # new target.
-            self.detected_markers[marker_id] = position
-            self.marker_sources[marker_id] = source
-            self._publish_markers()
             return
 
-        self.detected_markers[marker_id] = position
-        self.marker_sources[marker_id] = source
-        self.get_logger().info(
-            f'marker {marker_id} detected by {source} at '
-            f'({position[0]:.2f}, {position[1]:.2f})')
-        self._publish_markers()
+        self.detected_markers[marker_id] = (
+            float(message.position.x),
+            float(message.position.y),
+            float(message.position.z),
+        )
 
-    def _on_start_request(self, request, response):
+        self.get_logger().info(
+            f'marker {marker_id} detected by '
+            f'{message.drone_id} at '
+            f'({message.position.x:.2f}, '
+            f'{message.position.y:.2f}); '
+            'queued until mission completion'
+        )
+
+    def _on_start_request(
+            self,
+            _request,
+            response):
         self._start_requested = True
         response.success = True
-        response.message = 'mission start requested'
+        response.message = (
+            'mission start requested'
+        )
         return response
 
-    def _on_kill_request(self, request, response):
-        # Cut motors on every drone immediately, then freeze the FSM (the
-        # _tick early-return below) so no further setpoints/go_to commands go
-        # out. Hard emergency stop: the drones drop rather than land -- that's
-        # deliberate, a controlled drop beats driving into a wall.
-        self._killed = True
-        for handle in self.drones.values():
-            handle.send_emergency()
-        self._set_state('KILLED')
-        self.get_logger().warn('EMERGENCY KILL: motors cut on all drones, mission halted')
-        response.success = True
-        response.message = 'emergency kill: motors cut on all drones'
-        return response
-
-    # ---- FSM -----------------------------------------------------
     def _tick(self):
-        if self._killed:
-            return
-
         now = time.monotonic()
-        if self.state in {
-            'TAKEOFF',
-            'ALIGN_HOME',
-            'START_COVERAGE',
-            'COVERING',
-            'RETURN_HOME',
-        }:
-            if self._check_flight_envelope(now):
-                return
 
-        if self.state == 'PREPARE':
+        if self.state == 'DECOMPOSE':
             self._do_decompose()
+            self._set_state('PLAN')
+
+        elif self.state == 'PLAN':
             self._do_plan()
+            self._set_state(
+                'PUBLISH_PLAN'
+            )
+
+        elif self.state == 'PUBLISH_PLAN':
             self._publish_plan()
-            self._begin_trajectory_uploads()
-            self._set_state('UPLOADING_TRAJECTORIES')
-        elif self.state == 'UPLOADING_TRAJECTORIES':
-            if self._trajectory_uploads_finished():
-                self._set_state('AWAITING_START')
+            self._set_state(
+                'AWAITING_START'
+            )
+
         elif self.state == 'AWAITING_START':
             if self._start_requested:
-                self._set_state('TAKEOFF')
+                self._set_state(
+                    'TAKEOFF'
+                )
+
         elif self.state == 'TAKEOFF':
             self._step_takeoff(now)
-        elif self.state == 'ALIGN_HOME':
-            self._step_align_home(now)
-        elif self.state == 'START_COVERAGE':
-            self._step_start_coverage(now)
+
+        elif self.state == 'TRANSIT_TO_COVERAGE':
+            self._step_transit_to_coverage(
+                now
+            )
+
         elif self.state == 'COVERING':
             self._step_covering(now)
+
         elif self.state == 'RETURN_HOME':
             self._step_return_home(now)
+
         elif self.state == 'LAND':
             self._step_land(now)
-        elif self.state == 'SAFETY_LAND':
-            self._step_safety_land(now)
-        elif self.state == 'AWAITING_UGV_DONE':
-            self.get_logger().info(
-                f'aerial mission complete, '
-                f'{len(self.detected_markers)} markers found: '
-                f'{sorted(self.detected_markers.keys())} -- '
-                'UGV completion wait not implemented; proceeding to DONE')
+
+        elif self.state == 'PUBLISH_MARKERS':
+            self._publish_markers(
+                final=True
+            )
             self._set_state('DONE')
+
         elif self.state == 'DONE':
-            pass
+            return
+
+        else:
+            raise RuntimeError(
+                f'unknown mission state: '
+                f'{self.state}'
+            )
 
     def _do_decompose(self):
-        # Single planner facade -- picks simple vs scopp from mission_map's
-        # `planner` field (see mission_planner.plan_zones). Both launch files'
-        # _compute_homes() call the exact same function so spawn points match
-        # the plan this node flies. zone_cells stays the {col,row,x,y} dict
-        # shape _publish_plan reads, whichever algorithm produced it.
-        self._zone_plans = plan_zones(
-            self.mission_map, self.drone_ids, self.dead_zone_margin)
-        self.zone_cells = {d: p.cells for d, p in self._zone_plans.items()}
-
-    @staticmethod
-    def _compress_collinear_waypoints(waypoints):
-        """Keep only start/end and direction-change points."""
-        cleaned = []
-        for point in waypoints:
-            point = (float(point[0]), float(point[1]))
-            if not cleaned or dist2d(cleaned[-1], point) > 1.0e-6:
-                cleaned.append(point)
-
-        if len(cleaned) <= 2:
-            return cleaned
-
-        compressed = [cleaned[0]]
-        for index in range(1, len(cleaned) - 1):
-            previous = cleaned[index - 1]
-            current = cleaned[index]
-            following = cleaned[index + 1]
-
-            first_dx = current[0] - previous[0]
-            first_dy = current[1] - previous[1]
-            second_dx = following[0] - current[0]
-            second_dy = following[1] - current[1]
-
-            cross = first_dx * second_dy - first_dy * second_dx
-            dot = first_dx * second_dx + first_dy * second_dy
-            if abs(cross) > 1.0e-7 or dot <= 0.0:
-                compressed.append(current)
-
-        compressed.append(cleaned[-1])
-        return compressed
-
-    @staticmethod
-    def _septic_coefficients(start_value, end_value, duration):
-        """Degree-7 smoothstep: zero velocity/acceleration/jerk at both ends."""
-        duration = max(float(duration), 1.0e-3)
-        delta = float(end_value) - float(start_value)
-        return [
-            float(start_value),
-            0.0,
-            0.0,
-            0.0,
-            35.0 * delta / duration**4,
-            -84.0 * delta / duration**5,
-            70.0 * delta / duration**6,
-            -20.0 * delta / duration**7,
+        boundary = [
+            tuple(point)
+            for point
+            in self.mission_map['boundary']
         ]
 
-    def _segment_duration(self, start_xy, end_xy):
-        distance = dist2d(start_xy, end_xy)
-        if distance <= 1.0e-6:
-            return 0.0
-
-        # max(ds/du) for 35u^4-84u^5+70u^6-20u^7 is 2.1875.
-        # This keeps polynomial peak velocity near cruise_speed.
-        speed_limited = 2.20 * distance / self.cruise_speed
-        return max(float(self.min_leg_duration), speed_limited)
-
-    def _build_trajectory(self, waypoints):
-        flight_waypoints = self._compress_collinear_waypoints(
-            waypoints)
-        pieces = []
-        total_duration = 0.0
-
-        for start_xy, end_xy in zip(
-            flight_waypoints[:-1],
-            flight_waypoints[1:],
-        ):
-            duration = self._segment_duration(
-                start_xy, end_xy)
-            if duration <= 0.0:
-                continue
-
-            piece = TrajectoryPolynomialPiece()
-            piece.duration = seconds_to_duration_msg(duration)
-            piece.poly_x = self._septic_coefficients(
-                start_xy[0], end_xy[0], duration)
-            piece.poly_y = self._septic_coefficients(
-                start_xy[1], end_xy[1], duration)
-            piece.poly_z = [
-                self.cruise_altitude,
-                0.0,
-                0.0,
-                0.0,
-                0.0,
-                0.0,
-                0.0,
-                0.0,
+        dead_zones = [
+            [
+                tuple(point)
+                for point
+                in dead_zone['points']
             ]
-            piece.poly_yaw = [0.0] * 8
-            pieces.append(piece)
-            total_duration += duration
+            for dead_zone
+            in (
+                self.mission_map.get(
+                    'dead_zones'
+                ) or []
+            )
+        ]
 
-        return flight_waypoints, pieces, total_duration
+        planner_starts = [
+            (
+                self.start_positions[
+                    drone_id
+                ][0],
+                self.start_positions[
+                    drone_id
+                ][1],
+            )
+            for drone_id in self.drone_ids
+        ]
+
+        self.mission_plans = plan_mission(
+            boundary,
+            dead_zones,
+            self.coverage_line_spacing,
+            self.drone_ids,
+            dead_zone_margin=(
+                self.dead_zone_margin
+            ),
+            profile=self.coverage_profile,
+            start_positions=planner_starts,
+        )
+
+        self.zone_cells = {
+            drone_id: plan.cells
+            for drone_id, plan
+            in self.mission_plans.items()
+        }
+
+    @staticmethod
+    def _build_cum_dist(waypoints):
+        cumulative = [0.0]
+
+        for index in range(
+                1,
+                len(waypoints)):
+            cumulative.append(
+                cumulative[-1]
+                + dist2d(
+                    waypoints[index - 1],
+                    waypoints[index],
+                )
+            )
+
+        return cumulative
 
     def _do_plan(self):
         for drone_id, handle in self.drones.items():
-            # Waypoints were already computed by the planner facade in
-            # _do_decompose (simple: boustrophedon; scopp: NN/TSP path) --
-            # waypoints[0] doubles as this drone's home, same contract for
-            # both algorithms.
-            handle.waypoints = self._zone_plans[drone_id].waypoints
-            if handle.waypoints:
-                home_xy = handle.waypoints[0]
-                handle.home_position = (
-                    float(home_xy[0]),
-                    float(home_xy[1]),
-                    0.0,
-                )
-                handle.last_target_xy = (
-                    float(home_xy[0]),
-                    float(home_xy[1]),
-                )
+            plan = self.mission_plans[
+                drone_id
+            ]
 
-            (
-                handle.flight_waypoints,
-                handle.trajectory_pieces,
-                handle.trajectory_duration,
-            ) = self._build_trajectory(handle.waypoints)
+            handle.waypoints = list(
+                plan.waypoints
+            )
+
+            configured_home = (
+                self.start_positions[
+                    drone_id
+                ]
+            )
+            handle.home_position = (
+                configured_home[0],
+                configured_home[1],
+                configured_home[2],
+            )
+
+            handle.cum_dist = (
+                self._build_cum_dist(
+                    handle.waypoints
+                )
+            )
 
             handle.arrived_index = 0
-            handle.done = len(handle.trajectory_pieces) == 0
+            handle.visited_mask = set()
+            handle.done = (
+                len(handle.waypoints) <= 1
+            )
+            handle.landing_sent = False
+            handle.landing_deadline = 0.0
+            handle.landed = False
 
             self.get_logger().info(
-                f'{drone_id}: coverage cells={len(handle.waypoints)}, '
-                f'flight turns={len(handle.flight_waypoints)}, '
-                f'pieces={len(handle.trajectory_pieces)}, '
-                f'duration={handle.trajectory_duration:.1f}s')
-
-    def _begin_trajectory_uploads(self):
-        for handle in self.drones.values():
-            if handle.trajectory_pieces:
-                handle.upload_trajectory()
-            else:
-                handle.upload_future = None
-        self._upload_started = True
-        self._upload_deadline = time.monotonic() + 30.0
-        self.get_logger().info(
-            'uploading onboard polynomial trajectories')
-
-    def _trajectory_uploads_finished(self):
-        if not self._upload_started:
-            return False
-        if time.monotonic() > self._upload_deadline:
-            raise RuntimeError(
-                'trajectory upload timed out after 30s')
-
-        for handle in self.drones.values():
-            future = handle.upload_future
-            if future is None:
-                continue
-            if not future.done():
-                return False
-            exception = future.exception()
-            if exception is not None:
-                raise RuntimeError(
-                    f'{handle.drone_id} trajectory upload failed: '
-                    f'{exception}')
-
-        self.get_logger().info(
-            'all onboard trajectories uploaded')
-        self._upload_started = False
-        return True
+                f'{drone_id}: home='
+                f'({configured_home[0]:.2f}, '
+                f'{configured_home[1]:.2f}), '
+                f'coverage waypoints='
+                f'{len(handle.waypoints)}'
+            )
 
     def _publish_plan(self):
-        # Zone is visualized as one small square per assigned cell (rather than
-        # a single merged polygon) -- matches the cell-based decomposition
-        # itself and needs no polygon geometry to build.
-        half = self.coverage_line_spacing / 2.0
+        half_width = (
+            self.coverage_line_spacing
+            / 2.0
+        )
+
         zone_array = ZoneAssignmentArray()
-        for drone_id, cells in self.zone_cells.items():
-            za = ZoneAssignment(drone_id=drone_id)
+
+        for drone_id, cells \
+                in self.zone_cells.items():
+            assignment = ZoneAssignment(
+                drone_id=drone_id
+            )
+
             for cell in cells:
-                cx, cy = cell['x'], cell['y']
-                pmsg = PolygonMsg()
-                pmsg.points = [
-                    Point32(x=float(cx - half), y=float(cy - half), z=0.0),
-                    Point32(x=float(cx + half), y=float(cy - half), z=0.0),
-                    Point32(x=float(cx + half), y=float(cy + half), z=0.0),
-                    Point32(x=float(cx - half), y=float(cy + half), z=0.0),
+                center_x, center_y = (
+                    cell.center
+                )
+
+                polygon = PolygonMsg()
+                polygon.points = [
+                    Point32(
+                        x=float(
+                            center_x
+                            - half_width
+                        ),
+                        y=float(
+                            center_y
+                            - half_width
+                        ),
+                        z=0.0,
+                    ),
+                    Point32(
+                        x=float(
+                            center_x
+                            + half_width
+                        ),
+                        y=float(
+                            center_y
+                            - half_width
+                        ),
+                        z=0.0,
+                    ),
+                    Point32(
+                        x=float(
+                            center_x
+                            + half_width
+                        ),
+                        y=float(
+                            center_y
+                            + half_width
+                        ),
+                        z=0.0,
+                    ),
+                    Point32(
+                        x=float(
+                            center_x
+                            - half_width
+                        ),
+                        y=float(
+                            center_y
+                            + half_width
+                        ),
+                        z=0.0,
+                    ),
                 ]
-                za.polygons.append(pmsg)
-            zone_array.zones.append(za)
-        self.zones_pub.publish(zone_array)
+
+                assignment.polygons.append(
+                    polygon
+                )
+
+            zone_array.zones.append(
+                assignment
+            )
+
+        self.zones_pub.publish(
+            zone_array
+        )
 
         path_array = CoveragePathArray()
-        for drone_id, handle in self.drones.items():
-            cp = CoveragePath(drone_id=drone_id)
-            path_msg = Path()
-            path_msg.header.frame_id = self.mission_map.get('frame_id', 'map')
+        frame_id = str(
+            self.mission_map.get(
+                'frame_id',
+                'map',
+            )
+        )
+
+        for drone_id, handle \
+                in self.drones.items():
+            coverage_path = CoveragePath(
+                drone_id=drone_id
+            )
+
+            path_message = Path()
+            path_message.header.frame_id = (
+                frame_id
+            )
+            path_message.header.stamp = (
+                self.get_clock()
+                .now()
+                .to_msg()
+            )
+
             for x, y in handle.waypoints:
                 pose = PoseStamped()
-                pose.header.frame_id = path_msg.header.frame_id
-                pose.pose.position.x = float(x)
-                pose.pose.position.y = float(y)
-                pose.pose.position.z = self.cruise_altitude
+                pose.header = (
+                    path_message.header
+                )
+                pose.pose.position.x = (
+                    float(x)
+                )
+                pose.pose.position.y = (
+                    float(y)
+                )
+                pose.pose.position.z = (
+                    self.cruise_altitude
+                )
                 pose.pose.orientation.w = 1.0
-                path_msg.poses.append(pose)
-            cp.path = path_msg
-            path_array.paths.append(cp)
-        self.paths_pub.publish(path_array)
-        self.get_logger().info('published zone assignment and coverage paths')
-        self._publish_progress()  # 0/total for every drone, before flight even starts
+
+                path_message.poses.append(
+                    pose
+                )
+
+            coverage_path.path = (
+                path_message
+            )
+            path_array.paths.append(
+                coverage_path
+            )
+
+        self.paths_pub.publish(
+            path_array
+        )
+
+        self.get_logger().info(
+            'published zone assignment '
+            'and coverage paths'
+        )
+
+        self._publish_progress()
 
     def _step_takeoff(self, now):
         if not self._takeoff_sent:
-            for handle in self.drones.values():
+            for handle \
+                    in self.drones.values():
                 handle.send_takeoff(
                     self.cruise_altitude,
                     self.takeoff_duration,
                 )
+
             self._takeoff_sent = True
             self._phase_deadline = (
                 now
                 + self.takeoff_duration
                 + self.takeoff_settle_time
             )
+
             self.get_logger().info(
-                'onboard takeoff sent to all drones')
-        elif now >= self._phase_deadline:
-            self._align_sent = False
-            self._set_state('ALIGN_HOME')
-
-    def _step_align_home(self, now):
-        """Align each drone with the first trajectory point using one slow go_to."""
-        if not self._align_sent:
-            max_duration = 0.0
-            for handle in self.drones.values():
-                home_xy = (
-                    handle.home_position[0],
-                    handle.home_position[1],
-                )
-                current_xy = self.live_xy.get(
-                    handle.drone_id,
-                    home_xy,
-                )
-                duration = self._segment_duration(
-                    current_xy, home_xy)
-                duration = max(
-                    float(self.min_leg_duration),
-                    duration,
-                )
-                handle.send_go_to(
-                    (
-                        home_xy[0],
-                        home_xy[1],
-                        self.cruise_altitude,
-                    ),
-                    0.0,
-                    duration,
-                )
-                max_duration = max(
-                    max_duration, duration)
-
-            self._align_sent = True
-            self._phase_deadline = (
-                now
-                + max_duration
-                + self.leg_settle_margin
+                'takeoff sent to all drones'
             )
-            self.get_logger().info(
-                'aligning drones to trajectory start points')
-        elif now >= self._phase_deadline:
-            self._set_state('START_COVERAGE')
-
-    def _step_start_coverage(self, now):
-        if not self._trajectory_start_sent:
-            for handle in self.drones.values():
-                handle.visited_mask = set()
-                handle.arrived_index = 0
-                handle.done = not bool(
-                    handle.trajectory_pieces)
-                handle.start_future = None
-                if handle.trajectory_pieces:
-                    handle.start_trajectory()
-
-            self._trajectory_start_sent = True
-            self._trajectory_start_request_time = now
-            self.get_logger().info(
-                'starting onboard coverage trajectories')
             return
 
-        for handle in self.drones.values():
-            future = handle.start_future
-            if future is None:
-                continue
-            if not future.done():
-                return
-            exception = future.exception()
-            if exception is not None:
-                raise RuntimeError(
-                    f'{handle.drone_id} trajectory start failed: '
-                    f'{exception}')
+        if now >= self._phase_deadline:
+            self._coverage_transit_sent = (
+                False
+            )
+            self._set_state(
+                'TRANSIT_TO_COVERAGE'
+            )
 
-        for handle in self.drones.values():
-            handle.covering_start_time = (
-                self._trajectory_start_request_time)
+    def _step_transit_to_coverage(
+            self,
+            now):
+        """Move safely from physical starts to first coverage cells."""
+        if not self._coverage_transit_sent:
+            maximum_duration = 0.0
+            moving_count = 0
 
-        self._trajectory_started = True
+            for handle \
+                    in self.drones.values():
+                if not handle.waypoints:
+                    handle.done = True
+                    continue
+
+                target_xy = (
+                    float(
+                        handle.waypoints[0][0]
+                    ),
+                    float(
+                        handle.waypoints[0][1]
+                    ),
+                )
+
+                current_xy = self.live_xy.get(
+                    handle.drone_id,
+                    (
+                        handle.home_position[0],
+                        handle.home_position[1],
+                    ),
+                )
+
+                distance = dist2d(
+                    current_xy,
+                    target_xy,
+                )
+
+                if distance > self.arrival_radius:
+                    duration = max(
+                        self.min_leg_duration,
+                        distance
+                        / self.cruise_speed,
+                    )
+
+                    handle.send_go_to(
+                        (
+                            target_xy[0],
+                            target_xy[1],
+                            self.cruise_altitude,
+                        ),
+                        0.0,
+                        duration,
+                    )
+
+                    maximum_duration = max(
+                        maximum_duration,
+                        duration,
+                    )
+                    moving_count += 1
+                else:
+                    handle.last_target_xy = (
+                        target_xy
+                    )
+
+            self._coverage_transit_sent = True
+            self._phase_deadline = (
+                now
+                + maximum_duration
+                + (
+                    self.leg_settle_margin
+                    if moving_count > 0
+                    else 0.0
+                )
+            )
+
+            self.get_logger().info(
+                'transiting from physical '
+                'starts to coverage starts: '
+                f'{moving_count} moving drones'
+            )
+            return
+
+        if now >= self._phase_deadline:
+            self._init_covering()
+            self._set_state('COVERING')
+
+    def _init_covering(self):
+        now = time.monotonic()
+
+        for handle \
+                in self.drones.values():
+            handle.covering_start_time = now
+            handle.arrived_index = 0
+            handle.visited_mask = set()
+            handle.done = (
+                len(handle.waypoints) <= 1
+            )
+
+            if handle.waypoints:
+                handle.last_target_xy = (
+                    float(
+                        handle.waypoints[0][0]
+                    ),
+                    float(
+                        handle.waypoints[0][1]
+                    ),
+                )
+
         self._publish_progress()
-        self.get_logger().info(
-            'all onboard coverage trajectories accepted')
-        self._set_state('COVERING')
+
+    @staticmethod
+    def _interpolate_path(
+            waypoints,
+            cumulative_distance,
+            target_distance):
+        if target_distance <= 0.0:
+            return waypoints[0]
+
+        if target_distance \
+                >= cumulative_distance[-1]:
+            return waypoints[-1]
+
+        for index in range(
+                1,
+                len(cumulative_distance)):
+            if cumulative_distance[index] \
+                    < target_distance:
+                continue
+
+            segment_length = (
+                cumulative_distance[index]
+                - cumulative_distance[
+                    index - 1
+                ]
+            )
+
+            ratio = (
+                0.0
+                if segment_length <= 1.0e-9
+                else (
+                    target_distance
+                    - cumulative_distance[
+                        index - 1
+                    ]
+                ) / segment_length
+            )
+
+            x0, y0 = waypoints[
+                index - 1
+            ]
+            x1, y1 = waypoints[index]
+
+            return (
+                x0
+                + ((x1 - x0) * ratio),
+                y0
+                + ((y1 - y0) * ratio),
+            )
+
+        return waypoints[-1]
 
     def _publish_progress(self):
-        array = DroneProgressArray()
-        for handle in self.drones.values():
-            array.progress.append(DroneProgress(
-                drone_id=handle.drone_id,
-                waypoint_index=handle.arrived_index,
-                total_waypoints=len(handle.waypoints),
-                visited_indices=sorted(handle.visited_mask),
-            ))
-        self.progress_pub.publish(array)
+        progress_array = (
+            DroneProgressArray()
+        )
 
-    def _update_visited_cells(self, handle):
-        """Mark coverage cells only from the measured /states position.
+        for handle \
+                in self.drones.values():
+            progress_array.progress.append(
+                DroneProgress(
+                    drone_id=(
+                        handle.drone_id
+                    ),
+                    waypoint_index=(
+                        handle.arrived_index
+                    ),
+                    total_waypoints=(
+                        len(handle.waypoints)
+                    ),
+                    visited_indices=sorted(
+                        handle.visited_mask
+                    ),
+                )
+            )
 
-        The onboard trajectory runs independently of GCS progress. Every
-        unvisited cell is checked so one missed corner cannot block later
-        cells from being reported correctly.
-        """
-        live_xy = self.live_xy.get(handle.drone_id)
+        self.progress_pub.publish(
+            progress_array
+        )
+
+    def _update_visited_cells(
+            self,
+            handle):
+        live_xy = self.live_xy.get(
+            handle.drone_id
+        )
+
         if live_xy is None:
             return False
+
         changed = False
-        for idx, wp in enumerate(handle.waypoints):
-            if idx in handle.visited_mask:
+
+        for index, waypoint \
+                in enumerate(
+                    handle.waypoints):
+            if index in handle.visited_mask:
                 continue
-            if dist2d(live_xy, wp) <= self.arrival_radius:
-                handle.visited_mask.add(idx)
-                if idx > handle.arrived_index:
-                    handle.arrived_index = idx
+
+            if dist2d(
+                    live_xy,
+                    waypoint) <= self.arrival_radius:
+                handle.visited_mask.add(
+                    index
+                )
+                handle.arrived_index = max(
+                    handle.arrived_index,
+                    index,
+                )
                 changed = True
+
         return changed
 
     def _step_covering(self, now):
-        """Monitor onboard trajectories; no periodic flight setpoints are sent."""
         progress_changed = False
 
-        for handle in self.drones.values():
-            if self._update_visited_cells(handle):
-                progress_changed = True
-
-            if handle.done:
+        for handle \
+                in self.drones.values():
+            if handle.landed:
+                if self._update_visited_cells(
+                        handle):
+                    progress_changed = True
                 continue
 
-            elapsed = now - handle.covering_start_time
-            if elapsed >= (
-                handle.trajectory_duration
-                + self.trajectory_settle_time
-            ):
-                handle.done = True
+            if handle.landing_sent:
+                if now >= handle.landing_deadline:
+                    handle.landed = True
+                    self.get_logger().info(
+                        f'{handle.drone_id} landing complete'
+                    )
+                continue
+
+            if handle.done:
+                handle.send_notify_setpoints_stop()
+                handle.send_land(0.02, self.land_duration)
+                handle.landing_sent = True
+                handle.landing_deadline = (
+                    now + self.land_duration + self.land_settle_time
+                )
                 self.get_logger().info(
-                    f'{handle.drone_id}: onboard trajectory complete '
-                    f'after {elapsed:.1f}s')
+                    f'{handle.drone_id} coverage complete; landing now'
+                )
+                continue
+
+            elapsed = (
+                now
+                - handle.covering_start_time
+            )
+            target_distance = (
+                elapsed
+                * self.cruise_speed
+            )
+            total_distance = (
+                handle.cum_dist[-1]
+            )
+
+            if target_distance \
+                    >= total_distance:
+                target_distance = (
+                    total_distance
+                )
+                handle.done = True
+                handle.send_notify_setpoints_stop()
+                handle.send_land(0.02, self.land_duration)
+                handle.landing_sent = True
+                handle.landing_deadline = (
+                    now + self.land_duration + self.land_settle_time
+                )
+                self.get_logger().info(
+                    f'{handle.drone_id} coverage complete; landing now'
+                )
+                continue
+
+            reference_xy = (
+                self._interpolate_path(
+                    handle.waypoints,
+                    handle.cum_dist,
+                    target_distance,
+                )
+            )
+
+            handle.send_cmd_full_state(
+                reference_xy,
+                self.cruise_altitude,
+            )
+
+            if self._update_visited_cells(
+                    handle):
+                progress_changed = True
 
         if progress_changed:
             self._publish_progress()
 
-        if all(handle.done for handle in self.drones.values()):
-            self._returning_sent = False
-            self._set_state('RETURN_HOME')
+        if all(
+                handle.landed
+                for handle
+                in self.drones.values()):
+            self._set_state(
+                'PUBLISH_MARKERS'
+            )
 
     def _step_return_home(self, now):
-        if not getattr(self, '_returning_sent', False):
-            max_duration = 0.0
-            for handle in self.drones.values():
+        if now \
+                < self._return_home_not_before:
+            return
+
+        if not self._returning_sent:
+            maximum_duration = 0.0
+
+            for handle \
+                    in self.drones.values():
                 home_xy = (
-                    handle.home_position[0],
-                    handle.home_position[1],
+                    float(
+                        handle.home_position[0]
+                    ),
+                    float(
+                        handle.home_position[1]
+                    ),
                 )
+
                 current_xy = self.live_xy.get(
                     handle.drone_id,
                     handle.last_target_xy,
                 )
-                duration = max(
-                    float(self.min_leg_duration),
-                    self._segment_duration(
-                        current_xy, home_xy),
+
+                distance = dist2d(
+                    current_xy,
+                    home_xy,
                 )
+                duration = max(
+                    self.min_leg_duration,
+                    distance
+                    / self.cruise_speed,
+                )
+
                 handle.send_go_to(
                     (
                         home_xy[0],
@@ -851,127 +1273,105 @@ class ControlNode(Node):
                     0.0,
                     duration,
                 )
-                max_duration = max(
-                    max_duration, duration)
+
+                maximum_duration = max(
+                    maximum_duration,
+                    duration,
+                )
 
             self._returning_sent = True
             self._phase_deadline = (
                 now
-                + max_duration
+                + maximum_duration
                 + self.leg_settle_margin
             )
+
             self.get_logger().info(
-                'returning to home positions with onboard go_to')
-        elif now >= self._phase_deadline:
+                'returning to crazyflies.yaml '
+                'initial positions'
+            )
+            return
+
+        if now >= self._phase_deadline:
             self._land_sent = False
             self._set_state('LAND')
 
     def _step_land(self, now):
         if not self._land_sent:
-            for handle in self.drones.values():
+            for handle \
+                    in self.drones.values():
                 handle.send_land(
-                    0.02, self.land_duration)
+                    0.02,
+                    self.land_duration,
+                )
+
             self._land_sent = True
             self._phase_deadline = (
                 now
                 + self.land_duration
                 + self.land_settle_time
             )
+
             self.get_logger().info(
-                'onboard land sent to all drones')
-        elif now >= self._phase_deadline:
-            self._set_state('AWAITING_UGV_DONE')
+                'land sent to all drones'
+            )
+            return
 
-    def _flight_bounds(self):
-        boundary = [
-            tuple(point)
-            for point in self.mission_map['boundary']
-        ]
-        xs = [point[0] for point in boundary]
-        ys = [point[1] for point in boundary]
-        margin = self.safety_boundary_margin
-        return (
-            min(xs) - margin,
-            max(xs) + margin,
-            min(ys) - margin,
-            max(ys) + margin,
-        )
-
-    def _check_flight_envelope(self, now):
-        """Repeated gross envelope violations trigger an onboard safety land."""
-        min_x, max_x, min_y, max_y = self._flight_bounds()
-
-        for drone_id, xyz in self.live_xyz.items():
-            x, y, z = xyz
-            stale = (
-                now
-                - self.live_state_time.get(drone_id, now)
-            ) > 1.0
-            if stale:
-                continue
-
-            violated = (
-                x < min_x
-                or x > max_x
-                or y < min_y
-                or y > max_y
-                or z > self.safety_max_altitude
-                or z < -0.20
+        if now >= self._phase_deadline:
+            self._set_state(
+                'PUBLISH_MARKERS'
             )
 
-            if violated:
-                self._safety_violations[drone_id] += 1
-            else:
-                self._safety_violations[drone_id] = 0
+    def _publish_markers(
+            self,
+            final):
+        marker_array = MarkerRecordArray()
 
-            if (
-                self._safety_violations[drone_id]
-                >= self.safety_violation_ticks
-            ):
-                self.get_logger().error(
-                    f'{drone_id} left flight envelope at '
-                    f'({x:.2f}, {y:.2f}, {z:.2f}); '
-                    'commanding safety land')
-                self._trigger_safety_land(now)
-                return True
+        for marker_id in sorted(
+                self.detected_markers):
+            x, y, z = (
+                self.detected_markers[
+                    marker_id
+                ]
+            )
 
-        return False
+            marker_array.markers.append(
+                MarkerRecord(
+                    marker_id=marker_id,
+                    position=Point(
+                        x=float(x),
+                        y=float(y),
+                        z=float(z),
+                    ),
+                )
+            )
 
-    def _trigger_safety_land(self, now):
-        if self._safety_land_sent:
-            return
-        for handle in self.drones.values():
-            handle.send_land(
-                0.02, self.land_duration)
-        self._safety_land_sent = True
-        self._phase_deadline = (
-            now
-            + self.land_duration
-            + self.land_settle_time
+        self.markers_pub.publish(
+            marker_array
         )
-        self._set_state('SAFETY_LAND')
 
-    def _step_safety_land(self, now):
-        if now >= self._phase_deadline:
-            self.get_logger().error(
-                'mission aborted after safety land')
-            self._set_state('DONE')
+        marker_ids = sorted(
+            self.detected_markers.keys()
+        )
 
-    def _publish_markers(self):
-        """Publishes the full current detected_markers set to /mission/markers
-        (latched) -- called incrementally as each new marker is found (see
-        _on_detection), so a UGV consumer sees markers as they're found
-        instead of waiting for the whole aerial mission to finish."""
-        array = MarkerRecordArray()
-        for marker_id, (x, y, z) in self.detected_markers.items():
-            array.markers.append(
-                MarkerRecord(marker_id=marker_id, position=Point(x=x, y=y, z=z)))
-        self.markers_pub.publish(array)
+        if final:
+            self.get_logger().info(
+                f'mission complete, '
+                f'{len(marker_ids)} markers: '
+                f'{marker_ids}'
+            )
+        else:
+            self.get_logger().info(
+                'published immediate '
+                'cumulative marker update: '
+                f'{marker_ids}'
+            )
 
 
 def main(args=None):
     rclpy.init(args=args)
     node = ControlNode()
+
     try:
         rclpy.spin(node)
     except KeyboardInterrupt:

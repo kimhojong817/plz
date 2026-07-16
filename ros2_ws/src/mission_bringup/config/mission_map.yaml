@@ -1,26 +1,19 @@
-frame_id: map
-grid_resolution: 0.1
-uav_cruise_altitude: 0.5
+# Known survey-area map, loaded directly (plain YAML, not a ROS2 parameter file).
+# control_node is given the path to this file via the `mission_map_path` parameter
+# and parses it itself with PyYAML. boundary is CCW; dead_zones are holes excluded
+# from coverage.
+frame_id: "map"
+grid_resolution: 0.10
+uav_cruise_altitude: 0.6
 coverage_line_spacing: 0.5
-# UAV 영역할당/경로계획 알고리즘. simple = 나이브 베이스라인(세로 band 분할 +
-# boustrophedon 스윕), scopp = SCoPP 기반(Lloyd 클러스터링 + greedy auction 할당
-# + KD-tree/TSP 경로). 미지정 시 simple.
-planner: simple
-# scopp일 때만 사용하는 경로 순서 profile. paper_nn = greedy nearest-neighbour
-# (빠름, 기본), metric_tsp = grid 최단경로 TSP(경로 더 짧지만 큰 zone에서 몇 초 소요).
-coverage_profile: paper_nn
 marker_size: 0.14
-detection_backend: yolo
-perception_runtime: docker
-docker_image: cf_perception:jetson
-cruise_speed: 0.28
-trajectory_settle_time: 0.6
-safety_boundary_margin: 0.75
-safety_max_altitude: 1.1
+detection_backend: "yolo"
+perception_runtime: "docker"
+docker_image: "cf_perception:jetson"
+
 yolo:
-  weights_path: ''
-  camera_pitch_degs:
-  - 45.0
+  weights_path: ""
+  camera_pitch_degs: [45.0]
   camera_latency_sec: 0.0
   pose_tolerance_sec: 0.6
   confidence_threshold: 0.15
@@ -66,21 +59,46 @@ yolo:
   registry_hypothesis_minimum_separation: 0.3
   registry_hypothesis_separation_chi2: 12.0
   registry_hypothesis_timeout: 60.0
-boundary:
-- - 0.0
-  - 0.0
-- - 4.0
-  - 0.0
-- - 4.0
-  - 4.3
-- - 0.0
-  - 4.3
+
+# COVERING-phase streaming reference speed, m/s. Lower this if cells are
+# being missed (visited_indices gaps in /mission/progress): the drone
+# tracks a faster-moving cmd_full_state reference more loosely, so it may
+# never come within control_node's `arrival_radius` parameter of every cell
+# center. See control_node.py's _step_covering/_update_visited_cells.
+cruise_speed: 0.15
+
+# SCoPP coverage path-planning profile (see path_planning.py):
+#   paper_nn   - greedy nearest-neighbour (KD-tree). Fast, default.
+#   metric_tsp - grid shortest-path TSP (Held-Karp <=20 targets, else
+#                cheapest-insertion + 2-opt). Shorter routes, but planning
+#                takes a few seconds per drone on large zones.
+coverage_profile: "paper_nn"
+
+boundary: [[0.0, 0.0], [4.0, 0.0], [4.0, 4.3], [0.0, 4.3]]
+
+# Dead zones are holes excluded from coverage. Unlike the old ㄹ-shape sweep,
+# the SCoPP path planner stitches cells with a 4-neighbour A* (path_planning.py),
+# so a dead zone in the *middle* of a zone is routed around cleanly rather than
+# jumped straight across -- obstacles no longer need to be tucked into a corner.
+# (A dead zone that splits a drone's region into two disconnected pieces still
+# degrades to a straight jump between the pieces -- see plan_node_path.)
 dead_zones:
-- name: obstacle_1
-  points: []
+  - name: "obstacle_1"
+    points: [[1.5, 1.0], [2.0, 1.0], [2.0, 2.0], [1.5, 2.0]]
+
+# Drone identity/count is NOT configured here -- crazyswarm2 already requires
+# crazyflies.yaml (mission_bringup/config/crazyflies.yaml) to exist and list
+# every robot with its radio uri/type, so that file is the single source of
+# truth for which drones fly: sim.launch.py/real.launch.py read its `enabled`
+# robots and use that as the drone_ids list everywhere (control_node,
+# cf_perception, gcs_dashboard). To fly with fewer than 3 drones, toggle
+# `enabled` per-robot in crazyflies.yaml -- nothing to change here.
+# Each drone's actual spawn point/home is computed at launch time by the SCoPP
+# planner as the start cell of whichever zone it's allocated (drone i is seeded
+# into the i-th slice of the arena, then Lloyd clustering + auction refine the
+# zones); home_yaw is always 0 (hardcoded in control_node.py). See
+# mission_planner.py / grid.seed_positions.
+
 ugv:
-  start_position:
-  - 0.5
-  - 0.0
-  - 0.0
+  start_position: [0.5, 0.0, 0.0]
   start_yaw: 0.0

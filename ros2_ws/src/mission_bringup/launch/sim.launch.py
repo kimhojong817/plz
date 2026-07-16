@@ -1,19 +1,17 @@
-"""Simulated end-to-end mission: crazyswarm2 sim backend + our 4 nodes.
+"""Simulated mission using crazyflies.yaml as the single source.
 
-Brings up:
-  - crazyswarm2's crazyflie_server (backend:=sim) for every `enabled` robot
-    in mission_bringup/config/crazyflies.yaml (that file is the single
-    source of truth for which drones fly -- see _enabled_drone_ids below)
-  - mission_control/control_node          (central FSM)
-  - cf_perception/sim_perception_node     (pose relay + ground-truth marker check)
-  - gcs_dashboard/gcs_node                (Flask + Three.js dashboard, default port 5000)
+For every enabled robot, crazyflies.yaml supplies:
+    - robot ID
+    - simulator initial_position
+    - SCoPP allocation seed
+    - RETURN_HOME position
 
-Swapping to real hardware means swapping ONLY the crazyswarm2 backend and the
-perception node (see real.launch.py) -- control_node, gcs_dashboard, and every
-topic/message contract stay exactly the same.
+Disabled robots are ignored by all mission nodes.
 """
+
+import json
+import math
 import os
-import tempfile
 
 import yaml
 from ament_index_python.packages import get_package_share_directory
@@ -22,79 +20,114 @@ from launch.actions import IncludeLaunchDescription, OpaqueFunction
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch_ros.actions import Node
 
-from mission_control.mission_planner import plan_zones
-
-# Must match control_node's `dead_zone_margin` parameter default -- both sides
-# run the exact same plan_zones() computation independently (rather than
-# passing data between the launch script and the node) so they always agree
-# on where each drone's zone (and therefore its home/spawn point) actually is,
-# whichever planner (simple/scopp) mission_map.yaml selects.
-DEAD_ZONE_MARGIN = 0.15
-
 
 def _enabled_drone_ids(crazyflies_cfg):
-    """crazyswarm2 already requires crazyflies.yaml to exist (radio uri/type
-    per robot), so it's the single source of truth for which drones fly --
-    not mission_map.yaml. Order follows the file's robots: mapping order,
-    which is also what assigns Nth-drone -> Nth-region in zone_split.py."""
+    """Return enabled robots in YAML insertion order."""
     return [
-        drone_id for drone_id, robot_cfg in crazyflies_cfg.get('robots', {}).items()
+        drone_id
+        for drone_id, robot_cfg
+        in crazyflies_cfg.get('robots', {}).items()
         if robot_cfg.get('enabled', True)
     ]
 
 
-def _compute_homes(mission_map, drone_ids):
-    """Each drone's home/spawn point is the first waypoint of its own assigned
-    zone -- e.g. the drone assigned the 3rd region spawns inside the 3rd
-    region, not at some unrelated point that then needs a long straight
-    commute to reach its own zone. Uses the same plan_zones() facade
-    control_node runs (simple/scopp per mission_map), and reads back each
-    plan's home."""
-    plans = plan_zones(mission_map, drone_ids, DEAD_ZONE_MARGIN)
-    return {drone_id: plan.home for drone_id, plan in plans.items()}
+def _read_start_positions(crazyflies_cfg, drone_ids):
+    """Read and validate enabled robots' initial_position."""
+    starts = {}
+
+    for drone_id in drone_ids:
+        robot_cfg = crazyflies_cfg['robots'][drone_id]
+        position = robot_cfg.get('initial_position')
+
+        if (
+                not isinstance(position, (list, tuple))
+                or len(position) != 3):
+            raise RuntimeError(
+                f'robots.{drone_id}.initial_position must be [x, y, z], '
+                f'got: {position}'
+            )
+
+        x = float(position[0])
+        y = float(position[1])
+        z = float(position[2])
+
+        if not all(
+                math.isfinite(value)
+                for value in (x, y, z)):
+            raise RuntimeError(
+                f'non-finite initial_position for {drone_id}: '
+                f'{position}'
+            )
+
+        starts[drone_id] = [x, y, z]
+
+    return starts
 
 
-def _generate_crazyflies_yaml(crazyflies_cfg, homes, base_crazyflies_path):
-    """Overwrite each robot's initial_position with its computed home point,
-    so the single source of truth for "where does this drone start" is the
-    same zone/path computation control_node itself uses -- takeoff only
-    rises straight up, so the spawn point and the path's start point must
-    always match or the drone would need to "commute" sideways afterward.
-    `enabled` is left exactly as loaded from crazyflies.yaml -- that file
-    decides which drones fly, this function only fills in where.
-    """
-    for drone_id, (x, y) in homes.items():
-        if drone_id in crazyflies_cfg.get('robots', {}):
-            crazyflies_cfg['robots'][drone_id]['initial_position'] = [x, y, 0.0]
+def _build(_context, *args, **kwargs):
+    del args
+    del kwargs
 
-    fd, generated_path = tempfile.mkstemp(prefix='crazyflies_generated_', suffix='.yaml')
-    with os.fdopen(fd, 'w') as f:
-        yaml.safe_dump(crazyflies_cfg, f)
-    return generated_path
+    bringup_share = get_package_share_directory(
+        'mission_bringup'
+    )
 
+    mission_map_path = os.path.join(
+        bringup_share,
+        'config',
+        'mission_map.yaml',
+    )
+    true_markers_path = os.path.join(
+        bringup_share,
+        'config',
+        'true_markers.yaml',
+    )
+    crazyflies_path = os.path.join(
+        bringup_share,
+        'config',
+        'crazyflies.yaml',
+    )
 
-def _build(context, *args, **kwargs):
-    bringup_share = get_package_share_directory('mission_bringup')
-    mission_map_path = os.path.join(bringup_share, 'config', 'mission_map.yaml')
-    true_markers_path = os.path.join(bringup_share, 'config', 'true_markers.yaml')
-    base_crazyflies_path = os.path.join(bringup_share, 'config', 'crazyflies.yaml')
+    with open(
+            crazyflies_path,
+            'r',
+            encoding='utf-8') as config_file:
+        crazyflies_cfg = yaml.safe_load(config_file)
 
-    with open(base_crazyflies_path, 'r') as f:
-        crazyflies_cfg = yaml.safe_load(f)
-    drone_ids = _enabled_drone_ids(crazyflies_cfg)
+    drone_ids = _enabled_drone_ids(
+        crazyflies_cfg
+    )
 
-    with open(mission_map_path, 'r') as f:
-        mission_map = yaml.safe_load(f)
-    homes = _compute_homes(mission_map, drone_ids)
-    generated_crazyflies_path = _generate_crazyflies_yaml(
-        crazyflies_cfg, homes, base_crazyflies_path)
+    if not drone_ids:
+        raise RuntimeError(
+            'no enabled drones found in crazyflies.yaml'
+        )
+
+    start_positions = _read_start_positions(
+        crazyflies_cfg,
+        drone_ids,
+    )
+
+    print(
+        '[sim.launch] enabled drones: '
+        f'{drone_ids}'
+    )
+    print(
+        '[sim.launch] starts from crazyflies.yaml: '
+        f'{start_positions}'
+    )
 
     crazyswarm2_launch = IncludeLaunchDescription(
-        PythonLaunchDescriptionSource(os.path.join(
-            get_package_share_directory('crazyflie'), 'launch', 'launch.py')),
+        PythonLaunchDescriptionSource(
+            os.path.join(
+                get_package_share_directory('crazyflie'),
+                'launch',
+                'launch.py',
+            )
+        ),
         launch_arguments={
             'backend': 'sim',
-            'crazyflies_yaml_file': generated_crazyflies_path,
+            'crazyflies_yaml_file': crazyflies_path,
             'mocap': 'False',
             'gui': 'False',
             'teleop': 'False',
@@ -111,6 +144,9 @@ def _build(context, *args, **kwargs):
             'mission_map_path': mission_map_path,
             'drone_ids': drone_ids,
             'start_immediately': False,
+            'start_positions_json': json.dumps(
+                start_positions
+            ),
         }],
     )
 
@@ -139,8 +175,15 @@ def _build(context, *args, **kwargs):
         }],
     )
 
-    return [crazyswarm2_launch, control_node, perception_node, gcs_node]
+    return [
+        crazyswarm2_launch,
+        control_node,
+        perception_node,
+        gcs_node,
+    ]
 
 
 def generate_launch_description():
-    return LaunchDescription([OpaqueFunction(function=_build)])
+    return LaunchDescription([
+        OpaqueFunction(function=_build),
+    ])
