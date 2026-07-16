@@ -74,7 +74,7 @@ cruise_speed: 0.15
 #                takes a few seconds per drone on large zones.
 coverage_profile: "paper_nn"
 
-boundary: [[0.0, 0.0], [4.0, 0.0], [4.0, 4.3], [0.0, 4.3]]
+boundary: [[0.0, 0.0], [4.0, 0.0], [4.0, 4.0], [0.0, 4.0]]
 
 # Dead zones are holes excluded from coverage. Unlike the old ㄹ-shape sweep,
 # the SCoPP path planner stitches cells with a 4-neighbour A* (path_planning.py),
@@ -84,7 +84,9 @@ boundary: [[0.0, 0.0], [4.0, 0.0], [4.0, 4.3], [0.0, 4.3]]
 # degrades to a straight jump between the pieces -- see plan_node_path.)
 dead_zones:
   - name: "obstacle_1"
-    points: [[1.5, 1.0], [2.0, 1.0], [2.0, 2.0], [1.5, 2.0]]
+    points: [[0.5, 1.0], [2.0, 1.0], [2.0, 2.0], [0.5, 2.0]]
+  - name: "obstacle_2"
+    points: [[2.0, 2.5], [3.5, 2.5], [3.5, 3.5], [2.0, 3.5]]
 
 # Drone identity/count is NOT configured here -- crazyswarm2 already requires
 # crazyflies.yaml (mission_bringup/config/crazyflies.yaml) to exist and list
