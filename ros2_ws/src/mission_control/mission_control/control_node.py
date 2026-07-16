@@ -120,6 +120,11 @@ class DroneHandle:
         self.landing_deadline = 0.0
         self.landed = False
 
+        self.transit_waypoints = []
+        self.transit_leg_index = 0
+        self.transit_leg_deadline = 0.0
+        self.transit_done = True
+
         self.last_target_xy = (
             float(home_position[0]),
             float(home_position[1]),
@@ -744,12 +749,23 @@ class ControlNode(Node):
             handle.landing_deadline = 0.0
             handle.landed = False
 
+            handle.transit_waypoints = list(
+                plan.transit_waypoints
+            )
+            handle.transit_leg_index = 0
+            handle.transit_done = (
+                not handle.transit_waypoints
+                or handle.done
+            )
+
             self.get_logger().info(
                 f'{drone_id}: home='
                 f'({configured_home[0]:.2f}, '
                 f'{configured_home[1]:.2f}), '
                 f'coverage waypoints='
-                f'{len(handle.waypoints)}'
+                f'{len(handle.waypoints)}, '
+                f'transit-in legs='
+                f'{len(handle.transit_waypoints)}'
             )
 
     def _publish_plan(self):
@@ -925,87 +941,86 @@ class ControlNode(Node):
     def _step_transit_to_coverage(
             self,
             now):
-        """Move safely from physical starts to first coverage cells."""
-        if not self._coverage_transit_sent:
-            maximum_duration = 0.0
-            moving_count = 0
+        """Fly each drone's transit-in path (real start -> home) leg by leg.
 
-            for handle \
-                    in self.drones.values():
+        Unlike coverage/return, this path is searched over the WHOLE grid
+        (mission_planner's transit_waypoints), so it may cross other drones'
+        zones -- it only avoids dead zones/the boundary. That matters because
+        a drone's real start position isn't guaranteed to land inside its own
+        allocated zone (Lloyd/auction can give that area to a neighbour), so
+        a single straight-line hop to the first coverage waypoint could cut
+        across a dead zone; walking the transit path instead keeps it legal.
+        """
+        if not self._coverage_transit_sent:
+            for handle in self.drones.values():
                 if not handle.waypoints:
                     handle.done = True
+                    handle.transit_done = True
                     continue
 
-                target_xy = (
-                    float(
-                        handle.waypoints[0][0]
-                    ),
-                    float(
-                        handle.waypoints[0][1]
-                    ),
-                )
-
-                current_xy = self.live_xy.get(
-                    handle.drone_id,
-                    (
-                        handle.home_position[0],
-                        handle.home_position[1],
-                    ),
-                )
-
-                distance = dist2d(
-                    current_xy,
-                    target_xy,
-                )
-
-                if distance > self.arrival_radius:
-                    duration = max(
-                        self.min_leg_duration,
-                        distance
-                        / self.cruise_speed,
-                    )
-
-                    handle.send_go_to(
-                        (
-                            target_xy[0],
-                            target_xy[1],
-                            self.cruise_altitude,
-                        ),
-                        0.0,
-                        duration,
-                    )
-
-                    maximum_duration = max(
-                        maximum_duration,
-                        duration,
-                    )
-                    moving_count += 1
-                else:
-                    handle.last_target_xy = (
-                        target_xy
-                    )
+                handle.transit_leg_index = 0
+                handle.transit_done = not handle.transit_waypoints
+                self._advance_transit_leg(handle, now)
 
             self._coverage_transit_sent = True
-            self._phase_deadline = (
-                now
-                + maximum_duration
-                + (
-                    self.leg_settle_margin
-                    if moving_count > 0
-                    else 0.0
-                )
-            )
 
             self.get_logger().info(
-                'transiting from physical '
-                'starts to coverage starts: '
-                f'{moving_count} moving drones'
+                'transiting from physical starts to coverage starts'
             )
             return
 
-        if now >= self._phase_deadline:
+        all_done = True
+
+        for handle in self.drones.values():
+            if handle.transit_done:
+                continue
+
+            if now >= handle.transit_leg_deadline:
+                self._advance_transit_leg(handle, now)
+
+            if not handle.transit_done:
+                all_done = False
+
+        if all_done:
             self._init_covering()
             self._set_state('COVERING')
+
+    def _advance_transit_leg(self, handle, now):
+        """Send the next leg of handle's transit-in path, or mark it done."""
+        if handle.transit_leg_index >= len(handle.transit_waypoints):
+            handle.transit_done = True
+            return
+
+        target_xy = (
+            float(handle.transit_waypoints[handle.transit_leg_index][0]),
+            float(handle.transit_waypoints[handle.transit_leg_index][1]),
+        )
+
+        current_xy = self.live_xy.get(
+            handle.drone_id,
+            (handle.home_position[0], handle.home_position[1]),
+        )
+
+        distance = dist2d(current_xy, target_xy)
+
+        if distance > self.arrival_radius:
+            duration = max(
+                self.min_leg_duration,
+                distance / self.cruise_speed,
+            )
+            handle.send_go_to(
+                (target_xy[0], target_xy[1], self.cruise_altitude),
+                0.0,
+                duration,
+            )
+            handle.transit_leg_deadline = (
+                now + duration + self.leg_settle_margin
+            )
+        else:
+            handle.last_target_xy = target_xy
+            handle.transit_leg_deadline = now
+
+        handle.transit_leg_index += 1
 
     def _init_covering(self):
         now = time.monotonic()

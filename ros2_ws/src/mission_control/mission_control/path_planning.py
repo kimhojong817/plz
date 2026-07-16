@@ -29,6 +29,15 @@ The stitched route starts AND ends at the depot (home): after visiting every
 owned cell in order, _stitch appends one more A* leg back to the depot, so
 the whole round trip -- including the way home -- stays on the grid and
 routes around obstacles the same way the outbound legs do.
+
+Separately, `plan_node_path` also computes `transit_waypoints`: an A* path
+from the drone's real physical start position to its depot, searched over
+the FULL grid (every valid cell, not just this node's owned ones) so it may
+freely cross other drones' zones -- only dead zones / the boundary are
+avoided, same as the rest of the grid. This covers the case where a drone's
+physical start isn't inside its own allocated zone (e.g. Lloyd/auction gave
+that area to a neighbour), so the drone doesn't have to cut a straight line
+over a dead zone to reach its own coverage area.
 """
 import heapq
 import math
@@ -42,10 +51,11 @@ class NoAdjacentPathError(Exception):
 
 
 class _NodeContext:
-    """The subset of the grid one drone plans over: its owned cells only."""
-    def __init__(self, grid, owned_cells):
+    """A subset of the grid to search over: either one drone's owned cells
+    (for the coverage route) or the whole grid (for the transit-in route)."""
+    def __init__(self, grid, cells):
         self.grid = grid
-        self.cells = list(owned_cells)
+        self.cells = list(cells)
         self.cell_by_id = {c.id: c for c in self.cells}
         self.valid_keys = {(c.row, c.col) for c in self.cells}
         self.id_by_key = {(c.row, c.col): c.id for c in self.cells}
@@ -295,10 +305,12 @@ def _metric_tsp_order(ctx, depot_id, target_cells):
 # Public entry point
 # --------------------------------------------------------------------------- #
 class NodePath:
-    def __init__(self, coverage_waypoints, home, distance):
+    def __init__(self, coverage_waypoints, home, distance, transit_waypoints):
         self.coverage_waypoints = coverage_waypoints  # [(x, y), ...], [0] == [-1] == home
         self.home = home                              # (x, y)
         self.distance = distance                      # meters, incl. return-to-home
+        self.transit_waypoints = transit_waypoints    # [(x, y), ...], real start -> home,
+                                                        # full-grid A* (dead zones only avoided)
 
 
 def _stitch(ctx, depot_id, ordered_cells):
@@ -325,6 +337,21 @@ def _stitch(ctx, depot_id, ordered_cells):
     return motion_ids
 
 
+def _transit_path(grid, node_position, depot):
+    """A* from the drone's real start position to its depot, searched over
+    the WHOLE grid (not just this node's owned cells) so it may cross other
+    drones' zones freely -- only dead zones / the boundary (i.e. cells that
+    never made it into `grid` at all) are avoided. Falls back to a direct
+    jump if the grid itself is split into disconnected pieces."""
+    full_ctx = _NodeContext(grid, grid.cells)
+    entry = start_cell(full_ctx, node_position)
+    try:
+        segment = adjacent_path(full_ctx, entry.id, depot.id)
+        return [full_ctx.cell_by_id[cid].center for cid in segment]
+    except NoAdjacentPathError:
+        return [entry.center, depot.center]
+
+
 def plan_node_path(grid, owned_cells, node_position, profile='paper_nn'):
     """Plan one drone's coverage path over its owned cells.
 
@@ -332,14 +359,17 @@ def plan_node_path(grid, owned_cells, node_position, profile='paper_nn'):
     starting AND ending at home (nearest owned cell to node_position) -- the
     return-to-home leg is stitched with the same 4-neighbour A* as the rest of
     the route, so it stays on the grid and routes around obstacles/other
-    zones instead of cutting a straight line back.
+    zones instead of cutting a straight line back. `transit_waypoints` is the
+    separate lead-in leg from the drone's real start position to that same
+    home, searched over the full grid -- see _transit_path.
     """
     if not owned_cells:
         home = (node_position[0], node_position[1])
-        return NodePath([], home, 0.0)
+        return NodePath([], home, 0.0, [])
 
     ctx = _NodeContext(grid, owned_cells)
     depot = start_cell(ctx, node_position)
+    transit_waypoints = _transit_path(grid, node_position, depot)
 
     if profile == 'metric_tsp':
         targets = sorted(owned_cells, key=lambda c: c.stable_index)
@@ -357,4 +387,4 @@ def plan_node_path(grid, owned_cells, node_position, profile='paper_nn'):
     for a, b in zip(waypoints, waypoints[1:]):
         distance += math.dist(a, b)
 
-    return NodePath(waypoints, home, distance)
+    return NodePath(waypoints, home, distance, transit_waypoints)

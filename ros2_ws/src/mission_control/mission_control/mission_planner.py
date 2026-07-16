@@ -14,10 +14,11 @@ from mission_control.path_planning import plan_node_path
 class MissionPlan:
     """Planning result owned by one drone."""
 
-    def __init__(self, cells, waypoints, home):
+    def __init__(self, cells, waypoints, home, transit_waypoints):
         self.cells = cells
         self.waypoints = waypoints
         self.home = home
+        self.transit_waypoints = transit_waypoints
 
 
 def _normalize_start_positions(start_positions, drone_ids):
@@ -111,11 +112,17 @@ def plan_mission(
             if node_path.coverage_waypoints
             else seed
         )
+        transit_waypoints = (
+            node_path.transit_waypoints
+            if node_path.coverage_waypoints
+            else []
+        )
 
         plans[drone_id] = MissionPlan(
             cells=owned_cells,
             waypoints=node_path.coverage_waypoints,
             home=home,
+            transit_waypoints=transit_waypoints,
         )
 
     return plans
